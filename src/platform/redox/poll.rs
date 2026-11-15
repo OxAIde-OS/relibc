@@ -9,8 +9,13 @@ use redox_protocols::protocol::O_CLOEXEC;
 use syscall::{Event, EventFlags, O_NONBLOCK};
 
 // TODO: close on thread exit?
+// The cached queue is tagged with the pid that opened it. A forked child
+// inherits the thread-local *and* the fd, so parent and child would share
+// one kernel event queue and each could consume the other's readiness
+// events, leaving one blocked forever (seen with sshd: the privsep child
+// never woke for data on its connection while the monitor polled).
 #[thread_local]
-static CACHED_EVENT_FD: Cell<Option<usize>> = Cell::new(None);
+static CACHED_EVENT_FD: Cell<Option<(usize, crate::platform::types::pid_t)>> = Cell::new(None);
 
 impl Sys {
     /// Wrapper to use epoll for poll
@@ -29,12 +34,17 @@ impl Sys {
             // TODO: 5 remaining poll flags...
         ];
 
+        let pid = <Sys as crate::platform::Pal>::getpid();
         let ep_fd = match CACHED_EVENT_FD.get() {
-            Some(fd) => fd,
-            None => {
+            Some((fd, owner)) if owner == pid => fd,
+            stale => {
+                if let Some((inherited, _)) = stale {
+                    // Drop this process's reference to the parent's queue.
+                    let _ = redox_rt::sys::close(inherited);
+                }
                 let ep =
                     redox_rt::sys::open_into_upper("/scheme/event", syscall::O_RDWR | O_CLOEXEC)?;
-                CACHED_EVENT_FD.set(Some(ep));
+                CACHED_EVENT_FD.set(Some((ep, pid)));
                 ep
             }
         };
