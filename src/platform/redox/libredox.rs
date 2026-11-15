@@ -153,6 +153,13 @@ pub fn fstat(fd: usize, buf: Option<Out<sys_stat::stat>>) -> Result<()> {
         ..Default::default()
     };
 
+    let mut buf = buf;
+    if let Some(minor) = crate::header::sys_ioctl::redox::gpu::render_minor(fd) {
+        // musl/glibc makedev(major, minor)
+        let (ma, mi) = (crate::header::sys_ioctl::redox::gpu::DRM_MAJOR, u64::from(minor));
+        buf.st_rdev = (((ma & 0xfffff000) << 32) | ((ma & 0xfff) << 8) | ((mi & 0xffffff00) << 12) | (mi & 0xff)) as dev_t;
+        buf.st_mode = (buf.st_mode & 0o7777) | 0o020000; // S_IFCHR
+    }
     out.write(buf);
     Ok(())
 }

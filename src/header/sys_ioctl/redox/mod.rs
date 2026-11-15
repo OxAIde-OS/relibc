@@ -26,6 +26,7 @@ const REQ_READ: u64 = 0;
 const REQ_WRITE: u64 = 1;
 
 mod drm;
+pub(crate) mod gpu;
 
 // TODO: some of the structs passed as T have padding bytes, so casting to a byte slice is UB
 
@@ -264,6 +265,9 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
             let name = (((request >> 8) & 0xFF) as u8) as char;
             let func = (request & 0xFF) as u8;
             match name {
+                'd' if gpu::is_render_node(fd) => {
+                    return unsafe { gpu::ioctl(fd, request, out) };
+                }
                 'd' => {
                     let buf = match dir {
                         0b10 => IoctlBuffer::Read(out, size),

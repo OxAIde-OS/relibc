@@ -106,12 +106,32 @@ impl Dev {
     unsafe fn prime_fd_to_handle(&self, mut buf: IoctlBuffer) -> Result<c_int> {
         let mut data = unsafe { buf.read::<drm_prime_handle>() }?;
         let metadata = [PRIME_FD_TO_HANDLE];
-        let handle = redox_rt::sys::sys_call_wo(
+        let handle = match redox_rt::sys::sys_call_wo(
             &[self.fd as usize, data.fd as usize][..],
             &[],
             syscall::CallFlags::empty(),
             &metadata,
-        )?;
+        ) {
+            // A buffer from another scheme (e.g. a dma-buf from the GPU's
+            // render node): send the fd itself, keeping the caller's copy.
+            Err(e) if e.errno == syscall::EXDEV => {
+                redox_rt::sys::sys_call_wo(
+                    self.fd as usize,
+                    &(data.fd as usize).to_ne_bytes(),
+                    syscall::CallFlags::FD | syscall::CallFlags::FD_CLONE,
+                    &metadata,
+                )?;
+                // A sendfd call returns the number of fds sent, not the
+                // scheme's answer: ask for the new handle separately.
+                redox_rt::sys::sys_call_rw(
+                    self.fd as usize,
+                    &mut [],
+                    syscall::CallFlags::empty(),
+                    &metadata,
+                )?
+            }
+            r => r?,
+        };
         data.handle = handle as u32;
         unsafe { buf.write(data) }?;
         Ok(0)
