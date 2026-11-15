@@ -36,10 +36,17 @@ impl timespec {
         let delta_nsec = later.tv_nsec.checked_sub(earlier.tv_nsec)?;
 
         let time = if delta_nsec < 0 {
-            let roundup_sec = -delta_nsec / NANOSECONDS + 1;
+            // Borrow whole seconds: ceil(-delta_nsec / NANOSECONDS). The
+            // nanoseconds are then delta_nsec plus the borrowed amount; this
+            // used to subtract delta_nsec instead, making e.g.
+            // 5.000_100 - 4.999_900 come out as ~2 s instead of 200 us. Every
+            // timed wait whose deadline crossed a second boundary waited ~2 s
+            // too long (pthread_cond_timedwait with CLOCK_REALTIME, Rust's
+            // park_timeout and Condvar::wait_timeout on Redox).
+            let roundup_sec = (-delta_nsec + NANOSECONDS - 1) / NANOSECONDS;
             timespec {
                 tv_sec: delta_sec - time_t::from(roundup_sec),
-                tv_nsec: roundup_sec * NANOSECONDS - delta_nsec,
+                tv_nsec: delta_nsec + roundup_sec * NANOSECONDS,
             }
         } else {
             timespec {
