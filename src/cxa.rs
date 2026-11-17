@@ -86,12 +86,8 @@ pub unsafe extern "C" fn __cxa_thread_atexit_impl(
 
 // called internally
 pub unsafe fn __cxa_thread_finalize() {
-    // Release the borrow before each call: a destructor may register another
-    // one (Rust std's TLS teardown does), which would panic with "RefCell
-    // already borrowed" if the list stayed borrowed.
-    loop {
-        let entry = DTORS.borrow_mut().pop();
-        let Some(entry) = entry else { break };
+    let mut dtors = DTORS.borrow_mut();
+    while let Some(entry) = dtors.pop() {
         (entry.func)(entry.obj);
     }
 }
