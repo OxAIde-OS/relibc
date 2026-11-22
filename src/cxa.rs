@@ -81,31 +81,7 @@ pub unsafe extern "C" fn __cxa_thread_atexit_impl(
     dso: *mut c_void,
 ) {
     let entry = CxaThreadAtExitFunc { func, obj, dso };
-    // Never allocate while DTORS is borrowed: the allocator may itself
-    // register a thread-local destructor and re-enter here, which panicked
-    // with "RefCell already borrowed" (uutils rm/mkdir at boot). Grow into a
-    // spare vector with no borrow held, then swap it in.
-    let mut spare: Vec<CxaThreadAtExitFunc> = Vec::new();
-    loop {
-        let mut dtors = DTORS.borrow_mut();
-        if dtors.len() < dtors.capacity() {
-            dtors.push(entry);
-            drop(dtors);
-            return;
-        }
-        if spare.capacity() > dtors.len() {
-            // Fits without allocating: move the entries over and swap.
-            spare.extend(dtors.drain(..));
-            spare.push(entry);
-            core::mem::swap(&mut *dtors, &mut spare);
-            drop(dtors);
-            // `spare` now holds the old, empty buffer; freed unborrowed.
-            return;
-        }
-        let want = dtors.len().saturating_mul(2).max(4);
-        drop(dtors);
-        spare = Vec::with_capacity(want);
-    }
+    DTORS.borrow_mut().push(entry);
 }
 
 // called internally
