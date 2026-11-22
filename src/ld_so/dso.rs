@@ -428,7 +428,7 @@ impl DSO {
                     image_size: usize::try_from(ph.p_filesz(NativeEndian))
                         .expect("always within bounds"),
                     segment_size: memsz,
-                    offset: (tls_offset + memsz).next_multiple_of(align),
+                    offset: Master::block_end(tls_offset, memsz, align),
                 }
             })
             .unwrap();
@@ -439,7 +439,7 @@ impl DSO {
                 // TODO: actually resolve the path to libc
                 path_c: CString::from_str("/lib/libc.so.6").unwrap(),
                 id,
-                tls_offset: tcb_master.offset,
+                tls_offset: tcb_master.dso_tls_offset(),
                 tls_module_id,
                 // TODO: add libc to DT_DEBUG
                 link: None,
@@ -481,7 +481,7 @@ impl DSO {
         }
         .to_string();
         let tls_offset = match tcb_master {
-            Some(ref master) => master.offset,
+            Some(ref master) => master.dso_tls_offset(),
             _ => 0,
         };
         let entry_point = if is_pie_enabled(&elf) {
@@ -833,7 +833,7 @@ impl DSO {
                         image_size: usize::try_from(ph.p_filesz(endian))
                             .expect("always within bounds"),
                         segment_size: memsz,
-                        offset: (tls_offset + memsz).next_multiple_of(align),
+                        offset: Master::block_end(tls_offset, memsz, align),
                     });
                     log::trace!("  tcb master {:x?}", tcb_master);
                 }
@@ -1225,7 +1225,14 @@ impl DSO {
             })) as usize;
         } else {
             *resolver = __tlsdesc_static as *const () as usize;
-            *descriptor = sym + tls_offset + reloc.addend.unwrap_or_default();
+            // The descriptor holds the offset from the thread pointer. On
+            // aarch64 (TLS variant I) the TP points at the 16-byte TCB header
+            // in front of the static TLS block, so the block starts at TP + 16.
+            #[cfg(target_arch = "aarch64")]
+            let tp_to_tls_block = Master::AARCH64_TCB_SIZE;
+            #[cfg(not(target_arch = "aarch64"))]
+            let tp_to_tls_block = 0;
+            *descriptor = sym + tls_offset + tp_to_tls_block + reloc.addend.unwrap_or_default();
         }
     }
 
@@ -1316,7 +1323,18 @@ impl DSO {
                     0
                 };
 
-                set_usize(if reloc.kind == RelocationKind::TPOFF {
+                #[cfg(target_arch = "aarch64")]
+                let tpoff = if reloc.kind == RelocationKind::TPOFF {
+                    // Variant I: TP + 16 + (offset of the module's block) + symbol + addend.
+                    Some((a + b) + tls_obj.tls_offset + Master::AARCH64_TCB_SIZE)
+                } else {
+                    None
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let tpoff: Option<usize> = None;
+                set_usize(if let Some(tpoff) = tpoff {
+                    tpoff
+                } else if reloc.kind == RelocationKind::TPOFF {
                     (a + b).wrapping_sub(tls_obj.tls_offset)
                 } else {
                     tls_obj.tls_offset.wrapping_sub(a + b)

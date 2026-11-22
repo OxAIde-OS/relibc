@@ -31,6 +31,45 @@ pub struct Master {
 }
 
 impl Master {
+    /// Size of the TCB header between the thread pointer and the start of the
+    /// static TLS block on aarch64 (TLS variant I, `$tp + 16`).
+    #[cfg(target_arch = "aarch64")]
+    pub const AARCH64_TCB_SIZE: usize = 16;
+
+    /// `Master::offset` of a module placed after the already allocated
+    /// `tls_offset` bytes of static TLS.
+    ///
+    /// x86{_64}/others: the end of the block as seen from the TLS end
+    /// (the layout is backwards on x86), rounded up to the alignment.
+    /// aarch64 (variant I, the block grows upwards from the start of the
+    /// static TLS area): the block starts at `tls_offset` rounded up to its
+    /// alignment and `offset` is its end, `start + memsz`, so that it also
+    /// serves as the amount of static TLS used so far.
+    pub fn block_end(tls_offset: usize, memsz: usize, align: usize) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            tls_offset.next_multiple_of(align) + memsz
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            (tls_offset + memsz).next_multiple_of(align)
+        }
+    }
+
+    /// Offset used for TLS addressing (`DSO::tls_offset`): on aarch64 the
+    /// start of the block from the start of the static TLS area, elsewhere
+    /// `offset`.
+    pub fn dso_tls_offset(&self) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.offset - self.segment_size
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.offset
+        }
+    }
+
     /// The initial data for this TLS region
     pub unsafe fn data(&self) -> &'static [u8] {
         unsafe { slice::from_raw_parts(self.ptr, self.image_size) }
@@ -153,18 +192,18 @@ impl Tcb {
         if let Some(tls) = unsafe { self.tls() }
             && let Some(masters) = self.masters()
         {
-            for (i, master) in masters.iter().skip(self.num_copied_masters).enumerate() {
+            for master in masters.iter().skip(self.num_copied_masters) {
                 if master.image_size == 0 {
                     continue;
                 }
 
-                let master_idx = self.num_copied_masters + i;
                 let range = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
                     // x86{_64} TLS layout is backwards
                     self.tls_len - master.offset..self.tls_len - master.offset + master.image_size
                 } else if cfg!(target_arch = "aarch64") {
-                    // AArch64 p_vaddr is ignored for first master, this is experimentally determined
-                    let start = if master_idx == 0 { 0 } else { master.offset };
+                    // Variant I: the block starts at its offset from the TLS start (the
+                    // executable is first and gets offset 0).
+                    let start = master.dso_tls_offset();
                     start..start + master.image_size
                 } else {
                     master.offset..master.offset + master.image_size
@@ -235,8 +274,7 @@ impl Tcb {
                         // x86{_64} TLS layout is backwards
                         self.tls_len - master.offset
                     } else if cfg!(target_arch = "aarch64") {
-                        // AArch64 p_vaddr is ignored for first master
-                        if i == 0 { 0 } else { master.offset }
+                        master.dso_tls_offset()
                     } else {
                         master.offset
                     };
