@@ -60,12 +60,8 @@ impl Cond {
         self.wake(i32::MAX)
     }
     pub fn signal(&self) -> Result<(), Errno> {
-        // Was broadcast() since upstream 4faa3155 ("Use broadcast in Cond,
-        // for now.", no reason given). With the remlab design a waiter that
-        // hasn't slept yet sees `cur` changed and returns (Stale), so waking
-        // one is enough. Broadcasting woke every waiter per notify_one
-        // (xhcid with a worker queue: 480k wasted wake-ups per 21k requests).
-        self.wake(1)
+        self.broadcast()
+        //self.wake(1)
     }
     pub fn clockwait(
         &self,
