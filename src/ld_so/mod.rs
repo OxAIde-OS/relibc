@@ -111,6 +111,14 @@ fn static_init(
                 STATIC_TCB_MASTER.ptr = p_vaddr as *const u8;
                 STATIC_TCB_MASTER.image_size = p_filesz;
                 STATIC_TCB_MASTER.offset = valign;
+                // aarch64 (variant I): offset is the block end and the block
+                // starts at offset - segment_size, which must be 0 for the
+                // executable (local-exec code uses TP + 16 + off).
+                #[cfg(target_arch = "aarch64")]
+                {
+                    STATIC_TCB_MASTER.segment_size = p_memsz;
+                    STATIC_TCB_MASTER.offset = Master::block_end(0, p_memsz, p_align.max(1));
+                }
 
                 let tcb = Tcb::new(vsize).expect("failed to allocate TCB");
                 tcb.masters_ptr = ptr::addr_of_mut!(STATIC_TCB_MASTER);
