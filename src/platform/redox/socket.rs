@@ -498,12 +498,18 @@ unsafe fn deserialize_ancillary_data_from_stream(
 
                 redox_rt::sys::sys_call_ro(socket as usize, fds_bytes, call_flags, &[])?;
 
-                for (i, &fd) in fds_slice.iter().enumerate() {
+                // The scheme may deliver fewer fds than the stream announced (peer shut down early):
+                // unfilled slots stay usize::MAX, and must not be handed to the user as fds.
+                let got = fds_slice.iter().take_while(|&&fd| fd != usize::MAX).count();
+                if got == 0 {
+                    continue;
+                }
+                for (i, &fd) in fds_slice[..got].iter().enumerate() {
                     let offset = i * mem::size_of::<c_int>();
                     temp_posix_cmsg_data_buf[offset..offset + mem::size_of::<c_int>()]
                         .copy_from_slice(&(fd as c_int).to_le_bytes());
                 }
-                fd_count * mem::size_of::<c_int>()
+                got * mem::size_of::<c_int>()
             }
             (SOL_SOCKET, SCM_CREDENTIALS) => {
                 if cmsg_data_len_in_stream
