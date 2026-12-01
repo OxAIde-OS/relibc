@@ -332,8 +332,10 @@ asmfunction!(__relibc_internal_sigentry: ["
     mrs x3, nzcv
     stp x2, x3, [sp, #-16]!
 
+    // x2 is stored at the lower address (ArchIntRegs: x2, x1) and restored with ldp x2, x1.
+    // After this ldp, x2 holds the interrupted x1 and x3 the interrupted x2, so store (x3, x2).
     ldp x2, x3, [x0, #{tcb_sa_off} + {sa_tmp_x1_x2}]
-    stp x2, x3, [sp, #-16]!
+    stp x3, x2, [sp, #-16]!
     ldp x3, x4, [x0, #{tcb_sa_off} + {sa_tmp_x3_x4}]
     stp x4, x3, [sp, #-16]!
     ldp x5, x6, [x0, #{tcb_sa_off} + {sa_tmp_x5_x6}]
