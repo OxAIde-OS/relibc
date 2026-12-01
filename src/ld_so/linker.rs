@@ -213,6 +213,15 @@ impl Scope {
         }
     }
 
+    /// Forget global-scope entries whose object is gone. A failed RTLD_GLOBAL
+    /// `dlopen` (e.g. a missing dependency) adds the object before its
+    /// dependencies are loaded and drops it again on error.
+    fn prune_dead(&mut self) {
+        if let Self::Global { objs } = self {
+            objs.retain(|o| o.strong_count() > 0);
+        }
+    }
+
     fn set_owner(&mut self, obj: Weak<DSO>) {
         match self {
             Self::Global { .. } => panic!("attempted to set global scope owner"),
@@ -278,7 +287,7 @@ impl Scope {
             Self::Global { objs } => objs
                 .iter()
                 .skip(skip)
-                .map(|o| o.upgrade().unwrap())
+                .filter_map(|o| o.upgrade())
                 .find_map(get_sym),
             Self::Local { owner, objs } => {
                 let owner = owner
@@ -315,7 +324,7 @@ impl Scope {
                 eprintln!(
                     "[@global] {:?}",
                     objs.iter()
-                        .map(|x| x.upgrade().unwrap().name.clone())
+                        .map(|x| x.upgrade().map(|d| d.name.clone()).unwrap_or_else(|| "<dropped>".into()))
                         .collect::<Vec<_>>()
                 );
             }
@@ -661,7 +670,7 @@ impl Linker {
         let mut new_objects = Vec::new();
         let mut objects_data = Vec::new();
         let mut tcb_masters = Vec::new();
-        let loaded_dso = self.load_objects_recursive(
+        let loaded_dso = match self.load_objects_recursive(
             path,
             runpath,
             base_addr,
@@ -671,7 +680,15 @@ impl Linker {
             &mut tcb_masters,
             None,
             scope,
-        )?;
+        ) {
+            Ok(dso) => dso,
+            Err(err) => {
+                // Objects of the failed load are dropped now; don't leave
+                // dangling entries in the global scope.
+                GLOBAL_SCOPE.write().prune_dead();
+                return Err(err);
+            }
+        };
 
         unsafe {
             if !dlopened {
