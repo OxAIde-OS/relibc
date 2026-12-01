@@ -156,7 +156,7 @@ unsafe fn fd_ioctl(fd: c_int, request: c_ulong, out: *mut c_void, size: usize, e
         let flags = u32::from_ne_bytes(data[4..8].try_into().unwrap());
         // DRM_CLOEXEC is O_CLOEXEC (prime) / the same bit for syncobjs.
         if flags & crate::header::fcntl::O_CLOEXEC as u32 != 0 {
-            let _ = redox_rt::sys::fcntl(new_fd, syscall::flag::F_SETFD, crate::header::fcntl::FD_CLOEXEC as usize);
+            let _ = redox_rt::sys::fcntl(new_fd, redox_protocols::protocol::F_SETFD, crate::header::fcntl::FD_CLOEXEC as usize);
         }
         data[8..12].copy_from_slice(&(new_fd as i32).to_ne_bytes());
     } else {
