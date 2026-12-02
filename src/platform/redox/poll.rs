@@ -19,7 +19,50 @@ static CACHED_EVENT_FD: Cell<Option<(usize, crate::platform::types::pid_t)>> = C
 
 impl Sys {
     /// Wrapper to use epoll for poll
+    /// poll() that drops stale readiness (see readiness.rs) and waits again for the remaining time.
     pub(crate) fn redox_poll(
+        fds: &mut [poll::pollfd],
+        timeout: c_int,
+        sigmask: Option<&sigset_t>,
+    ) -> Result<c_int> {
+        let started = super::readiness::now_ms();
+        loop {
+            let remaining = if timeout < 0 {
+                timeout
+            } else {
+                (timeout as i64 - (super::readiness::now_ms() - started) as i64).max(0) as c_int
+            };
+            let n = Self::redox_poll_once(fds, remaining, sigmask)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            let mut valid = 0;
+            for pfd in fds.iter_mut() {
+                if pfd.revents == 0 || pfd.fd < 0 {
+                    continue;
+                }
+                let mut flags = EventFlags::empty();
+                if pfd.revents & poll::POLLIN > 0 {
+                    flags |= EventFlags::EVENT_READ;
+                }
+                if pfd.revents & poll::POLLOUT > 0 {
+                    flags |= EventFlags::EVENT_WRITE;
+                }
+                let always = pfd.revents & (poll::POLLERR | poll::POLLHUP | poll::POLLNVAL) != 0;
+                if !always && !super::readiness::currently_ready(pfd.fd as usize, flags) {
+                    pfd.revents = 0;
+                } else {
+                    valid += 1;
+                }
+            }
+            if valid > 0 || remaining == 0 {
+                return Ok(valid);
+            }
+            // only stale events were reported: poll again for the remaining time
+        }
+    }
+
+    fn redox_poll_once(
         fds: &mut [poll::pollfd],
         timeout: c_int,
         sigmask: Option<&sigset_t>,
