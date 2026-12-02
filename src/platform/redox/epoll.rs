@@ -108,54 +108,69 @@ impl Sys {
     ) -> Result<usize, Errno> {
         const { assert!(mem::size_of::<epoll_event>() == mem::size_of::<Event>()) }
 
-        if timeout != -1 {
-            register_timeout(epfd, timeout)?;
-        }
-        let mut callback = || {
-            syscall::read(
-                epfd,
-                // SAFETY: the const assert guarantees the same size
-                unsafe {
-                    slice::from_raw_parts_mut(
-                        events.as_mut_ptr().cast::<u8>(),
-                        events.len() * mem::size_of::<syscall::Event>(),
-                    )
-                },
-            )
-        };
-
-        let bytes_read = if let Some(sigmask) = sigmask {
-            // Allowset is inverse of sigset mask
-            let allowset = !sigmask;
-            redox_rt::signal::callback_or_signal_async(allowset, callback)
-        } else {
-            callback()
-        }?;
-
-        let read = bytes_read as usize / mem::size_of::<syscall::Event>();
-        assert!(read <= events.len());
-
-        let events_ptr = events.as_mut_ptr();
-        let mut count = 0;
-
-        for i in 0..read {
-            // SAFETY:
-            // We already checked the size and it's aligned
-            unsafe {
-                let event_ptr = events_ptr.add(i) as *const syscall::Event;
-                let event = ptr::read(event_ptr);
-
-                if event.id == syscall::EVENT_TIMEOUT_ID {
-                    continue;
-                }
-                let new_event =
-                    epoll_event::new(event_flags_to_epoll(event.flags), event.data.into());
-                events_ptr.add(count).write(new_event);
-                count += 1;
+        let started = super::readiness::now_ms();
+        loop {
+            if timeout != -1 {
+                let remaining = (timeout as i64 - (super::readiness::now_ms() - started) as i64).max(0);
+                register_timeout(epfd, remaining as c_int)?;
             }
-        }
+            let mut callback = || {
+                syscall::read(
+                    epfd,
+                    // SAFETY: the const assert guarantees the same size
+                    unsafe {
+                        slice::from_raw_parts_mut(
+                            events.as_mut_ptr().cast::<u8>(),
+                            events.len() * mem::size_of::<syscall::Event>(),
+                        )
+                    },
+                )
+            };
 
-        Ok(count)
+            let bytes_read = if let Some(sigmask) = sigmask {
+                // Allowset is inverse of sigset mask
+                let allowset = !sigmask;
+                redox_rt::signal::callback_or_signal_async(allowset, callback)
+            } else {
+                callback()
+            }?;
+
+            let read = bytes_read as usize / mem::size_of::<syscall::Event>();
+            assert!(read <= events.len());
+
+            let events_ptr = events.as_mut_ptr();
+            let mut count = 0;
+            let mut saw_timeout = false;
+
+            for i in 0..read {
+                // SAFETY:
+                // We already checked the size and it's aligned
+                unsafe {
+                    let event_ptr = events_ptr.add(i) as *const syscall::Event;
+                    let event = ptr::read(event_ptr);
+
+                    if event.id == syscall::EVENT_TIMEOUT_ID {
+                        saw_timeout = true;
+                        continue;
+                    }
+                    // Redox queues are edge-style: drop events whose data another reader already
+                    // consumed (exact for unix sockets, see readiness.rs).
+                    if !super::readiness::currently_ready(event.id, event.flags) {
+                        continue;
+                    }
+                    let new_event =
+                        epoll_event::new(event_flags_to_epoll(event.flags), event.data.into());
+                    events_ptr.add(count).write(new_event);
+                    count += 1;
+                }
+            }
+
+            if count == 0 && !saw_timeout && read > 0 {
+                // only stale events: wait again for the remaining time
+                continue;
+            }
+            return Ok(count);
+        }
     }
 }
 
