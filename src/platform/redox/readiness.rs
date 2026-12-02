@@ -13,7 +13,8 @@
 //! returned unchanged.
 
 use core::cell::Cell;
-use syscall::{Event, EventFlags, O_CLOEXEC, O_NONBLOCK, O_RDWR};
+use redox_protocols::protocol::O_CLOEXEC;
+use syscall::{Event, EventFlags, O_NONBLOCK, O_RDWR};
 
 use crate::{
     header::time::{CLOCK_MONOTONIC, timespec},
