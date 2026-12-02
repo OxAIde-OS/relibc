@@ -483,9 +483,12 @@ fn stage2(
 
     let name_or_path = if is_manual {
         // ld.so is run directly by user and not via execve() or similar systemcall
-        println!("argv: {:#?}", argv);
-        println!("envs: {:#?}", envs);
-        println!("auxv: {:#x?}", auxv);
+        // (the argv/envs/auxv dump upstream prints here is only shown with LD_DEBUG=all)
+        if envs.get("LD_DEBUG").is_some() {
+            println!("argv: {:#?}", argv);
+            println!("envs: {:#?}", envs);
+            println!("auxv: {:#x?}", auxv);
+        }
 
         if sp.argc() < 2 {
             eprintln!("ld.so [executable] [arguments...]");
