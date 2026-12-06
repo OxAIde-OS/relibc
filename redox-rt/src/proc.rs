@@ -1059,24 +1059,24 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
                         continue;
                     }
 
-                    let buf;
-
-                    // TODO: write! using some #![no_std] Cursor type (tracking the length)?
-                    #[cfg(target_pointer_width = "64")]
-                    {
-                        //buf = *b"grant-fd-AAAABBBBCCCCDDDD";
-                        //write!(&mut buf, "grant-fd-{:>016x}", grant.base).unwrap();
-                        buf = alloc::format!("grant-fd-{:>016x}", grant.base).into_bytes();
-                    }
-
+                    // Allocation-free: the caller (relibc fork) holds the heap lock across the fork, so
+                    // allocating here would deadlock (old-tracker#20).
+                    let mut buf = *b"grant-fd-0000000000000000";
                     #[cfg(target_pointer_width = "32")]
+                    let buf_len = 17;
+                    #[cfg(target_pointer_width = "64")]
+                    let buf_len = 25;
                     {
-                        //buf = *b"grant-fd-AAAABBBB";
-                        //write!(&mut buf[..], "grant-fd-{:>08x}", grant.base).unwrap();
-                        buf = alloc::format!("grant-fd-{:>08x}", grant.base).into_bytes();
+                        let digits = buf_len - 9;
+                        let mut v = grant.base as u64;
+                        for i in (0..digits).rev() {
+                            buf[9 + i] = b"0123456789abcdef"[(v & 0xf) as usize];
+                            v >>= 4;
+                        }
                     }
+                    let buf = &buf[..buf_len];
 
-                    let grant_fd = cur_addr_space_fd.dup_into_upper(&buf)?;
+                    let grant_fd = cur_addr_space_fd.dup_into_upper(buf)?;
 
                     let mut flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
 
