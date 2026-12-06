@@ -109,3 +109,12 @@ pub unsafe fn alloc_usable_size(ptr: *mut c_void) -> size_t {
     }
     unsafe { (*ALLOCATOR.get()).lock().usable_size(ptr.cast()) }
 }
+
+/// Take the heap lock for a `fork` (see platform::redox fork). Pair with `unlock_after_fork` in both parent and child.
+pub unsafe fn lock_for_fork() {
+    unsafe { (*ALLOCATOR.get()).manual_lock() };
+}
+
+pub unsafe fn unlock_after_fork() {
+    unsafe { (*ALLOCATOR.get()).manual_unlock() };
+}
