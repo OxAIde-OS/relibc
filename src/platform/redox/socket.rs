@@ -135,7 +135,22 @@ fn inner_af_inet(local: bool, buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
         // Skip the remote part
         parts.next();
     }
-    let mut unparsed_addr = Vec::from(parts.next().expect("missing address"));
+    // An unconnected/unbound socket (netstack's fpath is just "tcp:" or "/scheme/tcp/") has no address part at
+    // all: report the unspecified address instead of panicking (ssh calls getsockname right after socket(), #25).
+    let addr_part_opt = parts.next().filter(|p| !p.is_empty());
+    let Some(addr_part) = addr_part_opt else {
+        let ret = sockaddr_in {
+            sin_family: AF_INET as sa_family_t,
+            ..sockaddr_in::default()
+        };
+        let address_src = unsafe {
+            core::slice::from_raw_parts((&raw const ret).cast::<u8>(), size_of::<sockaddr_in>())
+        };
+        let to_copy = address_src.len().min(address_dst.len());
+        address_dst[..to_copy].copy_from_slice(&address_src[..to_copy]);
+        return size_of::<sockaddr_in>().try_into().unwrap();
+    };
+    let mut unparsed_addr = Vec::from(addr_part);
 
     let sep = memchr::memchr(b':', &unparsed_addr).expect("missing port");
     let (raw_addr, rest) = unparsed_addr.split_at_mut(sep);
