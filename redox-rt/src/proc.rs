@@ -1112,7 +1112,17 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
                     }
                     let buf = &buf[..buf_len];
 
-                    let grant_fd = cur_addr_space_fd.dup_into_upper(buf)?;
+                    // The grant list was read a moment ago; a thread that was inside a scheme call can have
+                    // unmapped (or replaced) the grant since. EINVAL: no grant at that page any more; EBADF: the
+                    // page now holds a grant without a file. The parent no longer maps the shared scheme memory,
+                    // so the child must not either: skip it instead of failing the whole fork (old-tracker#32).
+                    let grant_fd = match cur_addr_space_fd.dup_into_upper(buf) {
+                        Ok(fd) => fd,
+                        Err(e) if e.errno == syscall::error::EINVAL || e.errno == syscall::error::EBADF => {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
 
                     let mut flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
 
