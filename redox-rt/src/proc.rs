@@ -991,12 +991,68 @@ pub(crate) unsafe fn release_snapshot_locks_in_child() {
     }
 }
 
+pub static FORK_STAGE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn report_fork_failure(stage: usize, errno: i32) {
+    // allocation-free: this runs with the heap lock held
+    let mut buf = [0u8; 48];
+    let mut n = 0;
+    for b in b"fork-fail stage " {
+        buf[n] = *b;
+        n += 1;
+    }
+    let mut digits = [0u8; 20];
+    let mut v = stage;
+    let mut d = 0;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[n] = digits[d];
+        n += 1;
+    }
+    for b in b" errno " {
+        buf[n] = *b;
+        n += 1;
+    }
+    let mut v = errno as usize;
+    let mut d = 0;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[n] = digits[d];
+        n += 1;
+    }
+    buf[n] = b'\n';
+    n += 1;
+    let _ = syscall::write(2, &buf[..n]);
+}
+
 pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
     let old_mask = crate::signal::get_sigmask()?;
-    let pid = unsafe {
+    let pid = match unsafe {
         Error::demux(__relibc_internal_fork_wrapper(
             core::ptr::from_ref::<ForkArgs>(args) as usize,
-        ))?
+        ))
+    } {
+        Ok(pid) => pid,
+        Err(e) => {
+            report_fork_failure(FORK_STAGE.load(core::sync::atomic::Ordering::Relaxed), e.errno);
+            return Err(e);
+        }
     };
 
     if pid == 0 {
@@ -1023,6 +1079,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
             ForkArgs::Init { this_thr_fd, .. } => this_thr_fd,
             ForkArgs::Managed => RtTcb::current().thread_fd(),
         };
+        FORK_STAGE.store(1, core::sync::atomic::Ordering::Relaxed);
         let NewChildProc {
             proc_fd,
             thr_fd,
@@ -1034,6 +1091,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
 
         // Copy existing files into new file table, but do not reuse the same file table (i.e. new
         // parent FDs will not show up for the child).
+        FORK_STAGE.store(2, core::sync::atomic::Ordering::Relaxed);
         let scratchpad = {
             cur_filetable_fd = cur_thr_fd.dup_into_upper(b"filetable-binary")?;
             new_filetable_fd = cur_filetable_fd.dup_into_upper(b"copy")?;
@@ -1064,13 +1122,17 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
             scratchpad_ptr.write(scratchpad);
         }
 
+        FORK_STAGE.store(3, core::sync::atomic::Ordering::Relaxed);
         // CoW-duplicate address space.
         {
             let new_addr_space_sel_fd = new_thr_fd.dup_into_upper(b"current-addrspace")?;
 
+            FORK_STAGE.store(4, core::sync::atomic::Ordering::Relaxed);
             let cur_addr_space_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
+            FORK_STAGE.store(5, core::sync::atomic::Ordering::Relaxed);
             let new_addr_space_fd = cur_addr_space_fd.dup_into_upper_snapshot(b"exclusive")?;
 
+            FORK_STAGE.store(6, core::sync::atomic::Ordering::Relaxed);
             let mut grant_desc_buf = [GrantDesc::default(); 16];
             loop {
                 let bytes_read = {
@@ -1116,6 +1178,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
                     // unmapped (or replaced) the grant since. EINVAL: no grant at that page any more; EBADF: the
                     // page now holds a grant without a file. The parent no longer maps the shared scheme memory,
                     // so the child must not either: skip it instead of failing the whole fork (old-tracker#32).
+                    FORK_STAGE.store(7, core::sync::atomic::Ordering::Relaxed);
                     let grant_fd = match cur_addr_space_fd.dup_into_upper(buf) {
                         Ok(fd) => fd,
                         Err(e) if e.errno == syscall::error::EINVAL || e.errno == syscall::error::EBADF => {
@@ -1130,6 +1193,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
                     flags.set(PROT_WRITE, grant.flags.contains(GrantFlags::GRANT_WRITE));
                     flags.set(PROT_EXEC, grant.flags.contains(GrantFlags::GRANT_EXEC));
 
+                    FORK_STAGE.store(8, core::sync::atomic::Ordering::Relaxed);
                     mmap_remote(
                         &new_addr_space_fd,
                         &grant_fd,
@@ -1157,6 +1221,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
                 __relibc_internal_fork_ret as *const () as usize,
                 initial_rsp as usize,
             );
+            FORK_STAGE.store(9, core::sync::atomic::Ordering::Relaxed);
             new_addr_space_sel_fd.write(&buf)?;
         }
         {
@@ -1165,9 +1230,11 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
             // Do this after the address space is cloned, since the kernel will get a shared
             // reference to the TCB and whatever pages stores the signal proc control struct.
             {
+                FORK_STAGE.store(10, core::sync::atomic::Ordering::Relaxed);
                 let new_sighandler_fd = new_thr_fd.dup_into_upper(b"sighandler")?;
                 new_sighandler_fd.write(&crate::signal::current_setsighandler_struct())?;
             }
+            FORK_STAGE.store(11, core::sync::atomic::Ordering::Relaxed);
             if let Some(ref proc_fd) = new_proc_fd {
                 sys_call(
                     proc_fd.as_raw_fd(),
@@ -1182,6 +1249,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
             }
         }
         {
+            FORK_STAGE.store(12, core::sync::atomic::Ordering::Relaxed);
             // Copy environment registers.
             let cur_env_regs_fd = cur_thr_fd.dup_into_upper(b"regs/env")?;
             let new_env_regs_fd = new_thr_fd.dup_into_upper(b"regs/env")?;
@@ -1196,6 +1264,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
     let (new_filetable_weak_fd, new_filetable_fd_idx) = {
         // TODO: Use file descriptor forwarding or something similar to avoid copying the file
         // table in the kernel.
+        FORK_STAGE.store(13, core::sync::atomic::Ordering::Relaxed);
         let new_filetable_sel_fd = new_thr_fd.dup_into_upper(b"current-filetable")?;
         new_filetable_sel_fd.write(&usize::to_ne_bytes(new_filetable_fd.as_raw_fd()))?;
         // downgrade to a kernel handle with only a Weak reference to the FdTbl
@@ -1206,12 +1275,14 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
         (weak, new_filetable_fd_idx)
     };
 
+    FORK_STAGE.store(14, core::sync::atomic::Ordering::Relaxed);
     new_filetable_weak_fd.call_wo(
         &new_filetable_weak_fd.as_raw_fd().to_ne_bytes(),
         syscall::CallFlags::FD,
         &[new_filetable_fd_idx as u64],
     )?;
 
+    FORK_STAGE.store(15, core::sync::atomic::Ordering::Relaxed);
     let start_fd = new_thr_fd.dup_into_upper(b"start")?;
     start_fd.write(&[0])?;
     Ok(new_pid)
