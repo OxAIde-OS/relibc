@@ -858,6 +858,16 @@ impl<const UPPER: bool> FdGuard<UPPER> {
         crate::sys::dup(self.fd, buf).map(FdGuard::new)
     }
 
+    /// The fork's address-space snapshot dup ("exclusive"): holds the registered heap lock around the syscall only.
+    pub fn dup_into_upper_snapshot(&self, buf: &[u8]) -> Result<FdGuardUpper> {
+        match fork_heap_hooks() {
+            Some((lock, unlock)) => crate::sys::dup_into_upper_snapshot(self.fd, buf, lock, unlock)
+                .map(FdGuard::new)?
+                .to_upper(),
+            None => self.dup_into_upper(buf),
+        }
+    }
+
     #[inline]
     pub fn dup_into_upper(&self, buf: &[u8]) -> Result<FdGuardUpper> {
         crate::sys::dup_into_upper(self.fd, buf)
@@ -956,6 +966,17 @@ pub fn create_set_addr_space_buf_for_fork(
 /// Spawns a new context which will not share the same address space as the current one. File
 /// descriptors from other schemes are reobtained with `dup`, and grants referencing such file
 /// descriptors are reobtained through `fmap`. Other mappings are kept but duplicated using CoW.
+/// Heap lock hooks registered by relibc: the heap lock is held only while the kernel snapshots the address space.
+static FORK_HEAP_HOOKS: SyncUnsafeCell<Option<(unsafe fn(), unsafe fn())>> = SyncUnsafeCell::new(None);
+
+pub fn set_fork_heap_hooks(lock: unsafe fn(), unlock: unsafe fn()) {
+    unsafe { *FORK_HEAP_HOOKS.get() = Some((lock, unlock)) };
+}
+
+fn fork_heap_hooks() -> Option<(unsafe fn(), unsafe fn())> {
+    unsafe { *FORK_HEAP_HOOKS.get() }
+}
+
 pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
     let old_mask = crate::signal::get_sigmask()?;
     let pid = unsafe {
@@ -965,6 +986,10 @@ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
     };
 
     if pid == 0 {
+        // the snapshot captured the heap lock as taken by this (forking) thread: release it in the child
+        if let Some((_, unlock)) = fork_heap_hooks() {
+            unsafe { unlock() };
+        }
         crate::signal::set_sigmask(Some(old_mask), None)?;
     }
     Ok(pid)
@@ -1033,7 +1058,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
             let new_addr_space_sel_fd = new_thr_fd.dup_into_upper(b"current-addrspace")?;
 
             let cur_addr_space_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
-            let new_addr_space_fd = cur_addr_space_fd.dup_into_upper(b"exclusive")?;
+            let new_addr_space_fd = cur_addr_space_fd.dup_into_upper_snapshot(b"exclusive")?;
 
             let mut grant_desc_buf = [GrantDesc::default(); 16];
             loop {

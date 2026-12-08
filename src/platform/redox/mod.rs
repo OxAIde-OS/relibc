@@ -480,12 +480,16 @@ impl Pal for Sys {
         // TODO: Find way to avoid lock.
         let _guard = CLONE_LOCK.write();
 
-        // Hold the heap lock across the fork: the child has only this thread, so a heap lock held by
-        // another thread at snapshot time would stay locked forever in the child (first malloc hangs,
-        // old-tracker#20). Lock order: CLONE_LOCK, then heap. fork_inner must not allocate.
-        unsafe { crate::platform::allocator::lock_for_fork() };
+        // The child has only this thread, so a heap lock held by another thread at snapshot time would stay locked
+        // forever in the child (first malloc hangs, old-tracker#20): the heap lock is held across the snapshot.
+        // The heap lock is taken only around the kernel's address-space snapshot (inside fork_impl through these hooks),
+        // not across the whole fork: holding it while taking the file-table mutex deadlocked against a thread that
+        // holds that mutex and allocates (old-tracker#21). Lock order there: CLONE_LOCK, then heap.
+        redox_rt::proc::set_fork_heap_hooks(
+            crate::platform::allocator::lock_for_fork,
+            crate::platform::allocator::unlock_after_fork,
+        );
         let r = redox_rt::proc::fork_impl(&redox_rt::proc::ForkArgs::Managed);
-        unsafe { crate::platform::allocator::unlock_after_fork() };
 
         #[cfg(not(feature = "no_trace"))]
         if !matches!(r, Ok(0)) {

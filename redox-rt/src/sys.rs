@@ -1024,6 +1024,48 @@ pub fn dup_into_upper(fd: usize, buf: &[u8]) -> Result<usize> {
     Ok(out)
 }
 
+/// `dup_into_upper` with the heap lock held only around the dup syscall itself (the address space snapshot of a
+/// fork). The fd-table index is reserved BEFORE the lock is taken, so no user-space lock is acquired while the heap is
+/// locked: holding the heap lock across the whole fork deadlocked against a thread that holds the file-table mutex
+/// and then allocates (old-tracker#21).
+pub fn dup_into_upper_snapshot(
+    fd: usize,
+    buf: &[u8],
+    heap_lock: unsafe fn(),
+    heap_unlock: unsafe fn(),
+) -> Result<usize> {
+    let _siglock = tmp_disable_signals();
+
+    let out_idx = {
+        let mut fdtbl_guard = current_filetable().inner.lock();
+        let fd_guard = current_filetable().fd.lock();
+        fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
+    };
+    let out = out_idx | syscall::UPPER_FDTBL_TAG;
+
+    unsafe { heap_lock() };
+    let res = unsafe {
+        syscall::syscall4(
+            syscall::SYS_DUP_INTO,
+            fd,
+            buf.as_ptr() as usize,
+            buf.len(),
+            out,
+        )
+    };
+    // parent only: the child's copy of the heap lock (taken above, captured by the snapshot) is released in
+    // fork_impl once the child resumes
+    unsafe { heap_unlock() };
+
+    if res.is_err() {
+        let mut guard = current_filetable().inner.lock();
+        let _ = guard.remove(out);
+        return res;
+    }
+
+    Ok(out)
+}
+
 pub fn dup_into_upper_raw(fd: usize, buf: &[u8]) -> Result<usize> {
     let out_idx = {
         let mut fdtbl_guard = current_filetable().inner.lock();
