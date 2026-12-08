@@ -94,6 +94,8 @@ unsafe extern "C" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) -> usiz
 
 unsafe extern "C" fn child_hook(scratchpad: &ForkScratchpad) {
     //let _ = syscall::write(1, alloc::format!("CUR{cur_filetable_fd}PROC{new_proc_fd}THR{new_thr_fd}\n").as_bytes());
+    // release the file-table/heap locks the fork snapshot captured as held, before any fd operation
+    unsafe { crate::proc::release_snapshot_locks_in_child() };
     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
     unsafe {
         crate::child_hook_common(crate::ChildHookCommonArgs {
