@@ -1043,6 +1043,13 @@ pub fn dup_into_upper_snapshot(
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
 
+    // Quiesce the process for the snapshot: take the file-table spinlocks, then the heap lock (the order every
+    // other thread uses: file table, then malloc), so that no other thread holds either at the instant the kernel
+    // copies the address space. Whatever is locked in the copy would stay locked forever in the single-threaded
+    // child (its first fd operation or malloc spins/sleeps for ever). The child releases them in fork_impl.
+    let table = current_filetable();
+    let g_inner = table.inner.lock();
+    let g_fd = table.fd.lock();
     unsafe { heap_lock() };
     let res = unsafe {
         syscall::syscall4(
@@ -1053,9 +1060,9 @@ pub fn dup_into_upper_snapshot(
             out,
         )
     };
-    // parent only: the child's copy of the heap lock (taken above, captured by the snapshot) is released in
-    // fork_impl once the child resumes
     unsafe { heap_unlock() };
+    drop(g_fd);
+    drop(g_inner);
 
     if res.is_err() {
         let mut guard = current_filetable().inner.lock();
@@ -1064,6 +1071,14 @@ pub fn dup_into_upper_snapshot(
     }
 
     Ok(out)
+}
+
+/// Child side of `dup_into_upper_snapshot`: the snapshot captured the file-table spinlocks as taken by the forking
+/// thread; release them. Must run first thing in the child, before any fd operation.
+pub unsafe fn release_snapshot_locks_in_child() {
+    let table = current_filetable();
+    table.fd.lockword.store(0, core::sync::atomic::Ordering::Release);
+    table.inner.lockword.store(0, core::sync::atomic::Ordering::Release);
 }
 
 pub fn dup_into_upper_raw(fd: usize, buf: &[u8]) -> Result<usize> {
