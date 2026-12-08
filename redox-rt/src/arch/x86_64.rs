@@ -111,6 +111,8 @@ unsafe extern "sysv64" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) ->
 
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe extern "sysv64" fn child_hook(scratchpad: &ForkScratchpad) {
+    // release the file-table/heap locks the fork snapshot captured as held, before any fd operation
+    unsafe { crate::proc::release_snapshot_locks_in_child() };
     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
     crate::child_hook_common(crate::ChildHookCommonArgs {
         new_thr_fd: FdGuard::new(scratchpad.new_thr_fd),
