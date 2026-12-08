@@ -977,6 +977,20 @@ fn fork_heap_hooks() -> Option<(unsafe fn(), unsafe fn())> {
     unsafe { *FORK_HEAP_HOOKS.get() }
 }
 
+/// Set (in the parent) while the file-table and heap locks are held for the snapshot, so the child's copy of memory
+/// sees it true: the child must release those locks before anything else (child_hook_common).
+pub static SNAPSHOT_LOCKS_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// First thing in a forked child: release the locks captured as held by the forking thread.
+pub(crate) unsafe fn release_snapshot_locks_in_child() {
+    if SNAPSHOT_LOCKS_HELD.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        unsafe { crate::sys::release_file_table_locks_in_child() };
+        if let Some((_, unlock)) = fork_heap_hooks() {
+            unsafe { unlock() };
+        }
+    }
+}
+
 pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
     let old_mask = crate::signal::get_sigmask()?;
     let pid = unsafe {
@@ -987,12 +1001,6 @@ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
 
     if pid == 0 {
         // the snapshot captured the heap lock as taken by this (forking) thread: release it in the child
-        if let Some((_, unlock)) = fork_heap_hooks() {
-            unsafe {
-                crate::sys::release_snapshot_locks_in_child();
-                unlock();
-            }
-        }
         crate::signal::set_sigmask(Some(old_mask), None)?;
     }
     Ok(pid)
