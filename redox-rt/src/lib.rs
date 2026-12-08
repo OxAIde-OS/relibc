@@ -302,6 +302,9 @@ struct ChildHookCommonArgs {
 }
 
 unsafe fn child_hook_common(args: ChildHookCommonArgs) {
+    // The fork snapshot captured the file-table and heap locks as held by the forking thread: release them first
+    // (the code below takes the file-table lock and allocates).
+    unsafe { crate::proc::release_snapshot_locks_in_child() };
     let new_filetable_fd = args.new_filetable_fd;
 
     let old_filetable_fd;

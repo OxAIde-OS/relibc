@@ -1051,6 +1051,7 @@ pub fn dup_into_upper_snapshot(
     let g_inner = table.inner.lock();
     let g_fd = table.fd.lock();
     unsafe { heap_lock() };
+    crate::proc::SNAPSHOT_LOCKS_HELD.store(true, core::sync::atomic::Ordering::Relaxed);
     let res = unsafe {
         syscall::syscall4(
             syscall::SYS_DUP_INTO,
@@ -1060,6 +1061,7 @@ pub fn dup_into_upper_snapshot(
             out,
         )
     };
+    crate::proc::SNAPSHOT_LOCKS_HELD.store(false, core::sync::atomic::Ordering::Relaxed);
     unsafe { heap_unlock() };
     drop(g_fd);
     drop(g_inner);
@@ -1075,7 +1077,7 @@ pub fn dup_into_upper_snapshot(
 
 /// Child side of `dup_into_upper_snapshot`: the snapshot captured the file-table spinlocks as taken by the forking
 /// thread; release them. Must run first thing in the child, before any fd operation.
-pub unsafe fn release_snapshot_locks_in_child() {
+pub unsafe fn release_file_table_locks_in_child() {
     let table = current_filetable();
     table.fd.lockword.store(0, core::sync::atomic::Ordering::Release);
     table.inner.lockword.store(0, core::sync::atomic::Ordering::Release);
