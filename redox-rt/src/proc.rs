@@ -988,7 +988,10 @@ pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
     if pid == 0 {
         // the snapshot captured the heap lock as taken by this (forking) thread: release it in the child
         if let Some((_, unlock)) = fork_heap_hooks() {
-            unsafe { unlock() };
+            unsafe {
+                crate::sys::release_snapshot_locks_in_child();
+                unlock();
+            }
         }
         crate::signal::set_sigmask(Some(old_mask), None)?;
     }
