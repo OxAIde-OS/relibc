@@ -162,28 +162,47 @@ pub unsafe extern "C" fn relibc_start_v1(
     unsafe { relibc_verify_host() };
 
     #[cfg(target_os = "redox")]
-    let thr_fd = redox_rt::proc::FdGuard::new(
-        unsafe {
+    let thr_fd = {
+        let raw = match unsafe {
             crate::platform::get_auxv_raw(sp.auxv().cast(), redox_rt::auxv_defs::AT_REDOX_THR_FD)
+        } {
+            Some(fd) => fd,
+            None => {
+                redox_rt::proc::report_start_failure(b"no thread fd present", 0, 0);
+                panic!("no thread fd present");
+            }
+        };
+        match redox_rt::proc::FdGuard::new(raw).to_upper() {
+            Ok(g) => g,
+            Err(e) => {
+                redox_rt::proc::report_start_failure(b"thread fd to upper", raw, e.errno);
+                panic!("failed to move thread fd to upper table");
+            }
         }
-        .expect("no thread fd present"),
-    )
-    .to_upper()
-    .expect("failed to move thread fd to upper table");
+    };
 
     #[cfg(target_os = "redox")]
     {
         if redox_rt::current_filetable().fd().is_none() {
-            let filetable_fd = unsafe {
+            let filetable_fd = match unsafe {
                 crate::platform::get_auxv_raw(
                     sp.auxv().cast(),
                     redox_rt::auxv_defs::AT_REDOX_FILETABLE_FD,
                 )
-            }
-            .expect("no filetable fd present");
-            let filetable_guard = redox_rt::proc::FdGuard::new(filetable_fd)
-                .to_upper()
-                .expect("failed to move filetable fd to upper table");
+            } {
+                Some(fd) => fd,
+                None => {
+                    redox_rt::proc::report_start_failure(b"no filetable fd present", 0, 0);
+                    panic!("no filetable fd present");
+                }
+            };
+            let filetable_guard = match redox_rt::proc::FdGuard::new(filetable_fd).to_upper() {
+                Ok(g) => g,
+                Err(e) => {
+                    redox_rt::proc::report_start_failure(b"filetable fd to upper", filetable_fd, e.errno);
+                    panic!("failed to move filetable fd to upper table");
+                }
+            };
             redox_rt::current_filetable()
                 .init_from_fd(filetable_guard)
                 .expect("failed to initialize FILETABLE");

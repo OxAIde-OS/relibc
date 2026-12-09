@@ -993,6 +993,47 @@ pub(crate) unsafe fn release_snapshot_locks_in_child() {
 
 pub static FORK_STAGE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// Allocation-free "start-fail <what> fd N errno E" on fd 2, for failures before the runtime is up.
+pub fn report_start_failure(what: &[u8], fd: usize, errno: i32) {
+    let mut buf = [0u8; 96];
+    let mut n = 0;
+    for b in b"start-fail " {
+        buf[n] = *b;
+        n += 1;
+    }
+    for b in what {
+        if n < 70 {
+            buf[n] = *b;
+            n += 1;
+        }
+    }
+    for (label, val) in [(&b" fd "[..], fd as u64), (&b" errno "[..], errno as u64)] {
+        for b in label {
+            buf[n] = *b;
+            n += 1;
+        }
+        let mut digits = [0u8; 20];
+        let mut v = val;
+        let mut d = 0;
+        loop {
+            digits[d] = b'0' + (v % 10) as u8;
+            d += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            buf[n] = digits[d];
+            n += 1;
+        }
+    }
+    buf[n] = b'\n';
+    n += 1;
+    let _ = unsafe { syscall::syscall3(syscall::SYS_WRITE, 2, buf.as_ptr() as usize, n) };
+}
+
 fn report_fork_failure(stage: usize, errno: i32) {
     // allocation-free: this runs with the heap lock held
     let mut buf = [0u8; 48];
