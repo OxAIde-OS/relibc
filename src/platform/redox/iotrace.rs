@@ -128,7 +128,7 @@ fn flush_state(st: &mut State, force_hdr: bool) {
     let path = alloc::format!("{}.{}", st.prefix, pid);
     if let Ok(fd) = redox_rt::sys::open(
         path.as_str(),
-        { use crate::header::fcntl::*; (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) as usize },
+        { use crate::header::fcntl::*; (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) as usize | 0o644 },
     ) {
         let _ = redox_rt::sys::posix_write(fd, out.as_bytes());
         let _ = redox_rt::sys::close(fd);
