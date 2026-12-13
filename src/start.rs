@@ -6,7 +6,7 @@ use core::{intrinsics, marker::PhantomData, ptr};
 use crate::{
     c_str::CStr,
     header::{libgen, stdlib},
-    ld_so::{self},
+    ld_so,
     platform::{
         self, Pal, Sys, get_auxvs,
         types::{c_char, c_int},
@@ -115,10 +115,6 @@ static INIT_ARRAY: [extern "C" fn(); 1] = [init_array];
 
 static mut INIT_COMPLETE: bool = false;
 
-#[used]
-#[unsafe(no_mangle)]
-static mut __relibc_init_environ: *mut *mut c_char = ptr::null_mut();
-
 extern "C" fn init_array() {
     // The thing is that we cannot guarantee if
     // init_array runs first or if relibc_start runs first
@@ -130,16 +126,25 @@ extern "C" fn init_array() {
     }
 
     unsafe {
-        if platform::environ.is_null() {
-            platform::environ = __relibc_init_environ;
-        }
-    }
-
-    unsafe {
         crate::pthread::init();
         INIT_COMPLETE = true;
         crate::platform::sys::iotrace_arm();
     }
+}
+
+pub(crate) unsafe fn init_argv_and_environ(sp: &Stack) {
+    let argv = sp.argv_with_last_null();
+    unsafe { platform::inner_argv.unsafe_set(copy_string_array(argv)) };
+    unsafe { platform::argv = platform::inner_argv.unsafe_mut().as_mut_ptr() };
+
+    if let Some(&arg) = unsafe { platform::inner_argv.unsafe_ref() }.first() {
+        unsafe { platform::program_invocation_name = arg };
+        unsafe { platform::program_invocation_short_name = libgen::basename(arg) };
+    }
+
+    let envp = sp.envp_with_last_null();
+    unsafe { platform::OUR_ENVIRON.unsafe_set(copy_string_array(envp)) };
+    unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
 }
 
 #[inline(never)]
@@ -214,28 +219,17 @@ pub unsafe extern "C" fn relibc_start_v1(
         false
     };
 
-    // Set up argc and argv
     let argc = sp.argc();
-    let argv = sp.argv_with_last_null();
-    unsafe { platform::inner_argv.unsafe_set(copy_string_array(argv)) };
-    unsafe { platform::argv = platform::inner_argv.unsafe_mut().as_mut_ptr() };
-    // Special code for program_invocation_name and program_invocation_short_name
-    if let Some(arg) = unsafe { platform::inner_argv.unsafe_ref() }.first() {
-        unsafe { platform::program_invocation_name = *arg };
-        unsafe { platform::program_invocation_short_name = libgen::basename(*arg) };
-    }
-    // We check for NULL here since ld.so might already have initialized it for us, and we don't
-    // want to overwrite it if constructors in .init_array of dependency libraries have called
-    // setenv.
     let envp = sp.envp_with_last_null();
-    if unsafe { platform::environ }.is_null() {
-        unsafe { platform::OUR_ENVIRON.unsafe_set(copy_string_array(envp)) };
-        unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
-    }
-
-    let auxvs = unsafe { get_auxvs(sp.auxv().cast()) };
     if !is_dynamically_linked {
+        unsafe { init_argv_and_environ(sp) };
+        let auxvs = unsafe { get_auxvs(sp.auxv().cast()) };
         unsafe { crate::platform::init(auxvs) };
+        #[cfg(target_os = "redox")]
+        unsafe {
+            let symtab = check_env(envp, b"LD_DEBUG=", b"symbols", b"all");
+            init_static_rdebug(sp, symtab)
+        };
         init_array();
         if unsafe { crate::platform::logger::init().is_err() } {
             log::error!("Logger has already been initialised");
@@ -243,12 +237,7 @@ pub unsafe extern "C" fn relibc_start_v1(
     }
 
     // (It would technically have been equally valid to just allow the option to be set to "1".)
-    if let Some(opt) = envp
-        .iter()
-        .filter_map(|x| *x)
-        .find_map(|var| var.strip_prefix(b"RELIBC_DEBUG_COMMIT_HASH="))
-        && matches!(opt.to_bytes(), b"1" | b"true")
-    {
+    if check_env(envp, b"RELIBC_DEBUG_COMMIT_HASH=", b"1", b"true") {
         let commit_hash =
             option_env!("RELIBC_COMMIT_HASH").unwrap_or("(unknown; not set by build.rs)");
         log::info!("Relibc commit hash: {commit_hash}");
@@ -276,4 +265,73 @@ pub unsafe extern "C" fn relibc_start_v1(
     unsafe { stdlib::exit(main(argc, platform::argv, platform::environ)) };
 
     unreachable!();
+}
+
+fn check_env(
+    envp: &[Option<CStr>],
+    key_prefix: &'static [u8],
+    key_val_1: &'static [u8],
+    key_val_2: &'static [u8],
+) -> bool {
+    envp.iter()
+        .filter_map(|x| *x)
+        .find_map(|var| var.strip_prefix(key_prefix))
+        .is_some_and(|opt| opt.to_bytes() == key_val_1 || opt.to_bytes() == key_val_2)
+}
+
+#[cfg(target_os = "redox")]
+unsafe fn init_static_rdebug(sp: &Stack, load_symtab: bool) {
+    use crate::ld_so::{
+        debug::{_r_debug, read_exe_path},
+        dso::{DSO, ElfFile, ProgramHeader},
+        file::MmapFile,
+    };
+    use object::{NativeEndian, elf, read::elf::ProgramHeader as _};
+
+    let auxv = sp.auxv().cast();
+    let at_phdr = unsafe { crate::platform::get_auxv_raw(auxv, redox_rt::auxv_defs::AT_PHDR) };
+    let at_phent = unsafe { crate::platform::get_auxv_raw(auxv, redox_rt::auxv_defs::AT_PHENT) };
+    let at_phnum = unsafe { crate::platform::get_auxv_raw(auxv, redox_rt::auxv_defs::AT_PHNUM) };
+
+    let (Some(phdr), Some(_), Some(phnum)) = (
+        at_phdr.filter(|&p| p != 0),
+        at_phent.filter(|&phent| phent == size_of::<ProgramHeader>()),
+        at_phnum,
+    ) else {
+        return;
+    };
+
+    let base = {
+        let phdrs = unsafe { core::slice::from_raw_parts(phdr as *const ProgramHeader, phnum) };
+        phdrs
+            .iter()
+            .find(|ph| ph.p_type(NativeEndian) == elf::PT_PHDR)
+            .map_or(0, |ph| {
+                let p_vaddr = usize::try_from(ph.p_vaddr(NativeEndian)).expect("within bounds");
+                phdr.wrapping_sub(p_vaddr)
+            })
+    };
+
+    let Some(name) = read_exe_path() else {
+        return;
+    };
+
+    let (rdebug_addr, mut link) = {
+        let mut guard = _r_debug.lock();
+        guard.r_ldbase = 0;
+        let link = guard.insert(base, &name, 0);
+        (&raw const *guard, link)
+    };
+
+    if load_symtab && let Ok(mmap) = MmapFile::open(name) {
+        let data = mmap.data();
+        if let Ok(elf) = ElfFile::parse(data)
+            && let Some(handle) = DSO::map_debug_symbols_raw(&mut link, &elf, data)
+        {
+            core::mem::forget(handle);
+        }
+    }
+
+    core::mem::forget(link);
+    let _ = redox_rt::signal::set_rdebug(rdebug_addr.addr());
 }

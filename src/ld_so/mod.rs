@@ -20,9 +20,9 @@ use crate::{
 
 pub const PATH_SEP: char = ':';
 
-mod access;
 pub mod debug;
 pub mod dso;
+pub mod file;
 pub mod linker;
 pub mod start;
 pub mod tcb;
@@ -32,6 +32,7 @@ static mut STATIC_TCB_MASTER: Master = Master {
     image_size: 0,
     segment_size: 0,
     offset: 0,
+    dlopened: false,
 };
 
 #[inline(never)]

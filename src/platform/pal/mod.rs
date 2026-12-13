@@ -357,7 +357,7 @@ pub trait Pal {
         Self::openat(AT_FDCWD, path, oflag, mode)
     }
 
-    /// Platform implementation of `openat()` (TODO) from [`fcntl.h`](crate::header::fcntl).
+    /// Platform implementation of [`openat()`](crate::header::fcntl::openat) from [`fcntl.h`](crate::header::fcntl).
     fn openat(dirfd: c_int, path: CStr, oflag: c_int, mode: mode_t) -> Result<c_int>;
 
     /// Platform implementation of [`pipe2()`](crate::header::unistd::pipe2) from [`unistd.h`](crate::header::unistd).
@@ -431,6 +431,9 @@ pub trait Pal {
 
     /// Platform implementation of [`sched_yield()`](crate::header::sched::sched_yield) from [`sched.h`](crate::header::sched).
     fn sched_yield() -> Result<()>;
+
+    /// Platform implementation of getting the path of current executable
+    fn self_exe(out: &mut [u8]) -> Result<usize>;
 
     /// Platform implementation of [`setgroups()`](crate::header::grp::setgroups) from [`grp.h`](crate::header::grp).
     unsafe fn setgroups(size: size_t, list: *const gid_t) -> Result<()>;
