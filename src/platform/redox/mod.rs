@@ -77,6 +77,7 @@ mod event;
 pub(crate) mod exec;
 mod extra;
 mod libcscheme;
+mod iotrace;
 mod libredox;
 pub(crate) mod path;
 mod poll;
@@ -246,7 +247,11 @@ impl Pal for Sys {
     }
 
     fn close(fd: c_int) -> Result<()> {
+        let t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
         let r = redox_rt::sys::close(fd as usize).map(|_| ());
+        if t0 != 0 {
+            iotrace::closed(t0, fd);
+        }
         trace_log!("close({fd}) = {:?}", r);
         r.map_err(Errno::from)
     }
@@ -258,10 +263,15 @@ impl Pal for Sys {
     }
 
     fn exit(status: c_int) -> ! {
+        iotrace::flush_final();
         redox_rt::sys::posix_exit(status)
     }
 
     unsafe fn execve(path: CStr, argv: *const *mut c_char, envp: *const *mut c_char) -> Result<()> {
+        if iotrace::on() {
+            iotrace::path_op("exec", iotrace::now_us(), path.to_bytes(), "");
+            iotrace::flush_final();
+        }
         self::exec::execve(
             Executable::AtPath(path),
             self::exec::ArgEnv::C { argv, envp },
@@ -477,6 +487,7 @@ impl Pal for Sys {
     }
 
     unsafe fn fork() -> Result<pid_t> {
+        iotrace::flush_final();
         // TODO: Find way to avoid lock.
         let _guard = CLONE_LOCK.write();
 
@@ -500,6 +511,9 @@ impl Pal for Sys {
     }
 
     fn fstatat(dirfd: c_int, path: Option<CStr>, buf: Out<stat>, flags: c_int) -> Result<()> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __pb: &[u8] = path.map(|p| p.to_bytes()).unwrap_or(b"");
+        let __r: Result<()> = (|| {
         let _siglock = tmp_disable_signals();
         // `path` should be non-null.
         let mut path = path.ok_or(Errno(EFAULT))?;
@@ -520,6 +534,9 @@ impl Pal for Sys {
         let file = openat2(dirfd, path, flags, fcntl::O_PATH)?;
         libredox::fstat(*file as usize, Some(buf))?;
         Ok(())
+        })();
+        if __t0 != 0 { iotrace::path_op("stat", __t0, __pb, if __r.is_ok() { "ok" } else { "err" }); }
+        __r
     }
 
     fn fstatvfs(fildes: c_int, buf: Out<statvfs>) -> Result<()> {
@@ -579,7 +596,12 @@ impl Pal for Sys {
     }
 
     fn getdents(fd: c_int, buf: &mut [u8], opaque: u64) -> Result<usize> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __r: Result<usize> = (|| {
         Ok(libredox::getdents(fd as usize, buf, opaque)?)
+        })();
+        if __t0 != 0 { iotrace::fd_op("getdents", __t0, fd, if __r.is_ok() { "ok" } else { "err" }); }
+        __r
     }
 
     fn dir_seek(_fd: c_int, _off: u64) -> Result<()> {
@@ -924,6 +946,8 @@ impl Pal for Sys {
         fildes: c_int,
         off: off_t,
     ) -> Result<*mut c_void> {
+        let __t0 = if iotrace::on() && flags & MAP_ANONYMOUS != MAP_ANONYMOUS { iotrace::now_us() } else { 0 };
+        let __r: Result<*mut c_void> = (|| {
         // 0 is invalid per spec
         if len == 0 {
             return Err(Errno(EINVAL));
@@ -946,6 +970,9 @@ impl Pal for Sys {
         } else {
             (unsafe { syscall::fmap(fildes as usize, &map) })?
         } as *mut c_void)
+        })();
+        if __t0 != 0 { iotrace::fd_op("mmap", __t0, fildes, &alloc::format!("len {len} off {off}")); }
+        __r
     }
 
     #[expect(unused_variables, reason = "function not yet implemented")]
@@ -1037,6 +1064,9 @@ impl Pal for Sys {
     }
 
     fn openat(dirfd: c_int, path: CStr, oflag: c_int, mode: mode_t) -> Result<c_int> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __pb: &[u8] = path.to_bytes();
+        let __r: Result<c_int> = (|| {
         let path = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
 
         // POSIX states that umask should affect the following:
@@ -1049,6 +1079,9 @@ impl Pal for Sys {
         let effective_mode = mode & !(redox_rt::sys::get_umask() as mode_t);
 
         Ok(libredox::openat(dirfd, path, oflag, effective_mode)? as c_int)
+        })();
+        if __t0 != 0 { iotrace::opened(__t0, __pb, oflag, __r.as_ref().map(|f| *f).map_err(|e| e.0)); }
+        __r
     }
 
     fn pipe2(mut fds: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
@@ -1165,8 +1198,13 @@ impl Pal for Sys {
     }
 
     fn read(fd: c_int, buf: &mut [u8]) -> Result<usize> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __r: Result<usize> = (|| {
         let fd = usize::try_from(fd).map_err(|_| Errno(EBADF))?;
         Ok(redox_rt::sys::posix_read(fd, buf)?)
+        })();
+        if __t0 != 0 { if let Ok(n) = &__r { iotrace::read_bytes(fd, *n); if iotrace::now_us() - __t0 > 5000 { iotrace::fd_op("slowread", __t0, fd, ""); } } }
+        __r
     }
 
     fn pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<usize> {

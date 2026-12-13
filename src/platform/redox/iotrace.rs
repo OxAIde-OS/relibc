@@ -1,0 +1,189 @@
+//! Opt-in I/O trace (old-tracker#20): SP3_IOTRACE=<prefix> makes every process append lines to
+//! `<prefix>.<pid>` (put the prefix on /scheme/shm). One line per open/stat/readdir/exec/mmap-of-file/close:
+//!   `<abs monotonic ms> <duration us> <op> <path or fd> [extra]`
+//! close lines carry the bytes read through that fd. Lines are buffered in RAM and flushed at ~0.5 s, when the
+//! buffer is large, at exit, before exec and before fork. Disabled: one relaxed atomic load per call.
+//! Never blocks: a busy trace lock (another thread, or re-entry from the allocator) just drops the event.
+
+use alloc::{string::String, vec::Vec};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+};
+
+static MODE: AtomicU8 = AtomicU8::new(0); // 0 undecided, 1 off, 2 on
+static LOCK: AtomicBool = AtomicBool::new(false);
+static mut ST: Option<State> = None;
+
+struct State {
+    prefix: String,
+    buf: String,
+    last_flush_ms: u64,
+    hdr_pid: i32,
+    fds: Vec<Option<(String, u64)>>,
+}
+
+pub fn now_us() -> u64 {
+    let mut ts = syscall::TimeSpec::default();
+    let _ = unsafe { syscall::clock_gettime(syscall::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+
+#[inline]
+pub fn on() -> bool {
+    match MODE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init(),
+    }
+}
+
+#[cold]
+fn init() -> bool {
+    unsafe {
+        if crate::platform::environ.is_null() {
+            return false; // too early (dynamic loader): decide later
+        }
+        let p = crate::header::stdlib::getenv(c"SP3_IOTRACE".as_ptr());
+        if p.is_null() {
+            MODE.store(1, Ordering::Relaxed);
+            return false;
+        }
+        let prefix = match core::ffi::CStr::from_ptr(p).to_str() {
+            Ok(s) if !s.is_empty() => String::from(s),
+            _ => {
+                MODE.store(1, Ordering::Relaxed);
+                return false;
+            }
+        };
+        if LOCK.swap(true, Ordering::Acquire) {
+            return false;
+        }
+        ST = Some(State { prefix, buf: String::new(), last_flush_ms: 0, hdr_pid: -1, fds: Vec::new() });
+        LOCK.store(false, Ordering::Release);
+        MODE.store(2, Ordering::Release);
+    }
+    true
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    if LOCK.swap(true, Ordering::Acquire) {
+        return None;
+    }
+    #[allow(static_mut_refs)]
+    let r = unsafe { ST.as_mut().map(f) };
+    LOCK.store(false, Ordering::Release);
+    r
+}
+
+fn flush_state(st: &mut State, force_hdr: bool) {
+    if st.buf.is_empty() {
+        return;
+    }
+    let pid = {
+        use crate::platform::{Pal, Sys};
+        Sys::getpid() as i32
+    };
+    let mut out = String::new();
+    if st.hdr_pid != pid || force_hdr {
+        let name = unsafe {
+            let p = crate::platform::program_invocation_name;
+            if p.is_null() { "?" } else { core::ffi::CStr::from_ptr(p).to_str().unwrap_or("?") }
+        };
+        let ppid = {
+            use crate::platform::{Pal, Sys};
+            Sys::getppid() as i32
+        };
+        let _ = writeln!(out, "# pid {pid} ppid {ppid} {name}");
+        st.hdr_pid = pid;
+    }
+    out.push_str(&st.buf);
+    st.buf.clear();
+    let path = alloc::format!("{}.{}", st.prefix, pid);
+    if let Ok(fd) = redox_rt::sys::open(
+        path.as_str(),
+        (syscall::O_WRONLY | syscall::O_CREAT | syscall::O_APPEND | syscall::O_CLOEXEC) as usize,
+    ) {
+        let _ = redox_rt::sys::posix_write(fd, out.as_bytes());
+        let _ = redox_rt::sys::close(fd);
+    }
+    st.last_flush_ms = now_us() / 1000;
+}
+
+fn line(st: &mut State, start_us: u64, op: &str, what: &str, extra: &str) {
+    let end = now_us();
+    let _ = writeln!(st.buf, "{} {} {} {} {}", start_us / 1000, end.saturating_sub(start_us), op, what, extra);
+    if st.buf.len() > 16 * 1024 || end / 1000 > st.last_flush_ms + 500 {
+        flush_state(st, false);
+    }
+}
+
+pub fn flush() {
+    if on() {
+        with(|st| flush_state(st, false));
+    }
+}
+
+pub fn path_op(op: &str, start_us: u64, path: &[u8], res: &str) {
+    with(|st| line(st, start_us, op, core::str::from_utf8(path).unwrap_or("?"), res));
+}
+
+pub fn opened(start_us: u64, path: &[u8], flags: i32, res: Result<i32, i32>) {
+    with(|st| {
+        let p = core::str::from_utf8(path).unwrap_or("?");
+        match res {
+            Ok(fd) => {
+                let fd_u = fd as usize;
+                if st.fds.len() <= fd_u {
+                    st.fds.resize(fd_u + 1, None);
+                }
+                st.fds[fd_u] = Some((String::from(p), 0));
+                let mut e = String::new();
+                let _ = write!(e, "fd {fd} flags {flags:#x}");
+                line(st, start_us, "open", p, &e);
+            }
+            Err(e) => {
+                let mut x = String::new();
+                let _ = write!(x, "err {e}");
+                line(st, start_us, "open", p, &x);
+            }
+        }
+    });
+}
+
+pub fn read_bytes(fd: i32, n: usize) {
+    with(|st| {
+        if let Some(Some(e)) = st.fds.get_mut(fd as usize) {
+            e.1 += n as u64;
+        }
+    });
+}
+
+pub fn fd_op(op: &str, start_us: u64, fd: i32, extra: &str) {
+    with(|st| {
+        let p = match st.fds.get(fd as usize) {
+            Some(Some((p, _))) => p.clone(),
+            _ => alloc::format!("fd{fd}"),
+        };
+        line(st, start_us, op, &p, extra);
+    });
+}
+
+pub fn closed(start_us: u64, fd: i32) {
+    with(|st| {
+        let (p, bytes) = match st.fds.get_mut(fd as usize).and_then(|e| e.take()) {
+            Some(e) => e,
+            None => (alloc::format!("fd{fd}"), 0),
+        };
+        let mut e = String::new();
+        let _ = write!(e, "read {bytes}");
+        line(st, start_us, "close", &p, &e);
+    });
+}
+
+/// Called right before the process image is replaced or the process ends.
+pub fn flush_final() {
+    if on() {
+        with(|st| flush_state(st, false));
+    }
+}
