@@ -44,14 +44,30 @@ fn init() -> bool {
         if crate::platform::environ.is_null() {
             return false; // too early (dynamic loader): decide later
         }
-        let p = crate::header::stdlib::getenv(c"SP3_IOTRACE".as_ptr());
-        if p.is_null() {
+        // Scan environ by hand: relibc's getenv may touch TLS, and the dynamic loader (this code) calls open/read
+        // before TLS exists (FSBASE 0: every exec crashed in the first iotrace build).
+        const KEY: &[u8] = b"SP3_IOTRACE=";
+        let mut found: Option<&[u8]> = None;
+        let mut e = crate::platform::environ;
+        while !(*e).is_null() {
+            let mut n = 0;
+            while *(*e).add(n) != 0 {
+                n += 1;
+            }
+            let b = core::slice::from_raw_parts(*e as *const u8, n);
+            if b.len() > KEY.len() && &b[..KEY.len()] == KEY {
+                found = Some(&b[KEY.len()..]);
+                break;
+            }
+            e = e.add(1);
+        }
+        let Some(found) = found else {
             MODE.store(1, Ordering::Relaxed);
             return false;
-        }
-        let prefix = match core::ffi::CStr::from_ptr(p).to_str() {
-            Ok(s) if !s.is_empty() => String::from(s),
-            _ => {
+        };
+        let prefix = match core::str::from_utf8(found) {
+            Ok(s) => String::from(s),
+            Err(_) => {
                 MODE.store(1, Ordering::Relaxed);
                 return false;
             }
