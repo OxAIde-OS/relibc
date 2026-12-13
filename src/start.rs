@@ -137,7 +137,8 @@ extern "C" fn init_array() {
 
     unsafe {
         crate::pthread::init();
-        INIT_COMPLETE = true
+        INIT_COMPLETE = true;
+        crate::platform::sys::iotrace_arm();
     }
 }
 

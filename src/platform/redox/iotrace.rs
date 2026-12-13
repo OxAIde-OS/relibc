@@ -12,6 +12,13 @@ use core::{
 };
 
 static MODE: AtomicU8 = AtomicU8::new(0); // 0 undecided, 1 off, 2 on
+/// Set once relibc is initialised (TLS, relocations): before that the dynamic loader must not touch `environ`
+/// (an exported static, reached through the GOT, which is still unrelocated: page fault at 0 on every exec).
+static READY: AtomicBool = AtomicBool::new(false);
+
+pub fn arm() {
+    READY.store(true, Ordering::Release);
+}
 static LOCK: AtomicBool = AtomicBool::new(false);
 static mut ST: Option<State> = None;
 
@@ -31,6 +38,9 @@ pub fn now_us() -> u64 {
 
 #[inline]
 pub fn on() -> bool {
+    if !READY.load(Ordering::Acquire) {
+        return false;
+    }
     match MODE.load(Ordering::Relaxed) {
         2 => true,
         1 => false,

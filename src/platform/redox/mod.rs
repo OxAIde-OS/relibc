@@ -78,6 +78,11 @@ pub(crate) mod exec;
 mod extra;
 mod libcscheme;
 mod iotrace;
+
+/// relibc is initialised: the I/O trace may now read its environment.
+pub fn iotrace_arm() {
+    iotrace::arm()
+}
 mod libredox;
 pub(crate) mod path;
 mod poll;
