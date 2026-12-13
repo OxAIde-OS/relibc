@@ -25,7 +25,7 @@ struct State {
 
 pub fn now_us() -> u64 {
     let mut ts = syscall::TimeSpec::default();
-    let _ = unsafe { syscall::clock_gettime(syscall::CLOCK_MONOTONIC, &mut ts) };
+    let _ = syscall::clock_gettime(syscall::CLOCK_MONOTONIC, &mut ts);
     ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
 }
 
@@ -102,7 +102,7 @@ fn flush_state(st: &mut State, force_hdr: bool) {
     let path = alloc::format!("{}.{}", st.prefix, pid);
     if let Ok(fd) = redox_rt::sys::open(
         path.as_str(),
-        (syscall::O_WRONLY | syscall::O_CREAT | syscall::O_APPEND | syscall::O_CLOEXEC) as usize,
+        { use crate::header::fcntl::*; (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) as usize },
     ) {
         let _ = redox_rt::sys::posix_write(fd, out.as_bytes());
         let _ = redox_rt::sys::close(fd);
