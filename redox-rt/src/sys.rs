@@ -724,13 +724,15 @@ pub fn fdcntl(
     }
     let _siglock = tmp_disable_signals();
 
+    // Lock order everywhere else is `inner` then `fd`; taking `fd` first (and `inner` again below while
+    // still holding `fd`) is an ABBA deadlock between two threads doing open/dup and dup2/move: both
+    // spin forever in these (spin-only) mutexes (old-tracker#36, tcowd threads all spinning).
+    let mut fdtbl_guard = current_filetable().inner.lock();
     let fd_guard = current_filetable().fd.lock();
     let mut old_flags = None;
     let out;
 
     {
-        let mut fdtbl_guard = current_filetable().inner.lock();
-
         let _ = fdtbl_guard.get_fd_flags(fd)?;
 
         out = match cmd {
@@ -776,8 +778,6 @@ pub fn fdcntl(
             &[cmd as u64],
         )
     };
-
-    let mut fdtbl_guard = current_filetable().inner.lock();
 
     if res.is_err() {
         match cmd {
