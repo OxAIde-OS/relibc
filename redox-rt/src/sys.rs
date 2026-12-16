@@ -990,9 +990,9 @@ pub mod fdprobe {
         if idx >= N || IN_PROBE.load(Ordering::Relaxed) {
             return;
         }
-        let tid = unsafe { crate::Tcb::current() }
-            .map(|t| (t.os_specific.thread_fd().as_raw_fd() & !syscall::UPPER_FDTBL_TAG) as u64)
-            .unwrap_or(0);
+        // thread id substitute that works before TLS exists: threads have distinct stacks
+        let marker = 0u8;
+        let tid = ((&marker as *const u8 as usize) >> 16) as u64 & 0xffff_ffff;
         let prev = OWNER[idx].swap(site << 32 | tid, Ordering::Relaxed);
         // kernel slot must be vacant: F_GETFL on a vacant slot is EBADF without touching any scheme.
         let r = unsafe { syscall::syscall3(syscall::SYS_FCNTL, out, syscall::F_GETFL, 0) };
@@ -1002,9 +1002,8 @@ pub mod fdprobe {
         if LOGGED.fetch_add(1, Ordering::Relaxed) >= 300 {
             return;
         }
-        let pid = crate::current_proc_fd().as_raw_fd() & !syscall::UPPER_FDTBL_TAG;
         log(&alloc::format!(
-            "FDPROBE: upper idx {idx} occupied in the kernel at reservation ({r:?}); now site {site} thread {tid}; last owner site {} thread {} (procfd {pid})\n",
+            "FDPROBE: upper idx {idx} occupied in the kernel at reservation ({r:?}); now site {site} thread {tid}; last owner site {} thread {}\n",
             prev >> 32,
             prev & 0xffff_ffff
         ));
