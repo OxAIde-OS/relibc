@@ -1017,7 +1017,7 @@ pub mod fdprobe {
                 return;
             }
             let opened = crate::current_namespace_fd().and_then(|ns| {
-                super::openat_into_upper(ns, "/scheme/debug/no-preserve", syscall::O_WRONLY | syscall::O_CLOEXEC, 0)
+                super::openat_into_upper(ns, "/scheme/debug/no-preserve", syscall::O_WRONLY | super::O_CLOEXEC, 0)
             });
             IN_PROBE.store(false, Ordering::Relaxed);
             fd = opened.unwrap_or(2);
