@@ -1322,6 +1322,11 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
         syscall::CallFlags::FD,
         &[new_filetable_fd_idx as u64],
     )?;
+    // The kernel consumed this fd (the call moved it into the child's file table) and sys_call_wo has already freed
+    // its index in our fd table. Dropping the guard would close that stale index a second time, by which time another
+    // thread may own it (a later open/dup reuses the freed index): its description would be closed or its
+    // reservation freed under it, surfacing as random EBADF/EINVAL/EOPNOTSUPP in other fork stages.
+    core::mem::forget(new_filetable_weak_fd);
 
     FORK_STAGE.store(15, core::sync::atomic::Ordering::Relaxed);
     let start_fd = new_thr_fd.dup_into_upper(b"start")?;
