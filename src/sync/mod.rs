@@ -99,14 +99,8 @@ impl FutexAtomicTy for AtomicI32 {
 }
 
 pub unsafe fn futex_wake_ptr(ptr: *mut impl FutexTy, n: i32) -> usize {
-    // A wake on an address that is no longer mapped (the waker's stack/TLS page was freed by the joining
-    // thread right after it saw the state change) has no waiters by definition: EFAULT is not an error here.
-    // It used to unwrap() and abort forkstress with 'Errno(14)' (old-tracker#36).
-    match unsafe { Sys::futex_wake(ptr.cast(), n as u32) } {
-        Ok(woken) => woken as usize,
-        Err(crate::error::Errno(syscall::EFAULT)) => 0,
-        Err(err) => panic!("futex_wake({ptr:p}, {n}) failed: {err:?}"),
-    }
+    // TODO: unwrap_unchecked?
+    unsafe { Sys::futex_wake(ptr.cast(), n as u32) }.unwrap() as usize
 }
 pub unsafe fn futex_wait_ptr<T: FutexTy>(
     ptr: *mut T,
