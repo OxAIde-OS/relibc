@@ -145,6 +145,15 @@ pub(crate) unsafe fn init_argv_and_environ(sp: &Stack) {
     let envp = sp.envp_with_last_null();
     unsafe { platform::OUR_ENVIRON.unsafe_set(copy_string_array(envp)) };
     unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
+
+    // FDPROBE=1 in the environment turns the upper-fd ownership probe on (off by default: it must never be able to
+    // stall a daemon at boot, old-tracker#36).
+    #[cfg(target_os = "redox")]
+    for &e in unsafe { platform::OUR_ENVIRON.unsafe_ref() } {
+        if !e.is_null() && unsafe { core::ffi::CStr::from_ptr(e) }.to_bytes() == b"FDPROBE=1" {
+            redox_rt::sys::fdprobe::enable();
+        }
+    }
 }
 
 #[inline(never)]

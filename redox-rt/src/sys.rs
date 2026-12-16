@@ -984,9 +984,16 @@ pub mod fdprobe {
     static IN_PROBE: AtomicBool = AtomicBool::new(false);
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    pub fn enable() {
+        ENABLED.store(true, Ordering::Relaxed);
+    }
     static FREED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
     pub fn stale_close(fd: usize) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 300 {
             log(&alloc::format!("FDPROBE: close(upper {}) got EBADF (stale or double close, user table left alone)\n", fd & !syscall::UPPER_FDTBL_TAG));
         }
@@ -1004,7 +1011,7 @@ pub mod fdprobe {
     /// Sites: 1 openat_into_upper, 2 dup_into_upper, 3 dup_into_upper_snapshot (fork), 4 dup_into_upper_raw, 5 fcntl(F_DUPFD upper)
     pub fn reserve(site: u64, out: usize) {
         let idx = out & !syscall::UPPER_FDTBL_TAG;
-        if idx >= N || IN_PROBE.load(Ordering::Relaxed) {
+        if !ENABLED.load(Ordering::Relaxed) || idx >= N || IN_PROBE.load(Ordering::Relaxed) {
             return;
         }
         // thread id substitute that works before TLS exists: threads have distinct stacks
