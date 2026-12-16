@@ -924,6 +924,9 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize> {
             }
         };
 
+        if out & syscall::UPPER_FDTBL_TAG != 0 {
+            fdprobe::reserve(5, out);
+        }
         let res = unsafe {
             syscall::syscall4(
                 syscall::SYS_DUP_INTO,
@@ -968,6 +971,62 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize> {
     unsafe { syscall::syscall3(syscall::SYS_FCNTL, fd, cmd, arg) }
 }
 
+
+/// Upper-fd ownership probe (old-tracker#36, ARM's fork errno 9/22/95): every upper index is reserved in the user table
+/// and only later inserted into the kernel table (a plain replace). If the kernel slot is already occupied when we reserve
+/// it, some path freed/handed out an index while the kernel still owns it: log who reserved it last (call site + thread)
+/// and who reserves it now, to the kernel log (/scheme/debug). Never aborts.
+pub mod fdprobe {
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    const N: usize = 8192;
+    static OWNER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static DBG_FD: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static IN_PROBE: AtomicBool = AtomicBool::new(false);
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Sites: 1 openat_into_upper, 2 dup_into_upper, 3 dup_into_upper_snapshot (fork), 4 dup_into_upper_raw, 5 fcntl(F_DUPFD upper)
+    pub fn reserve(site: u64, out: usize) {
+        let idx = out & !syscall::UPPER_FDTBL_TAG;
+        if idx >= N || IN_PROBE.load(Ordering::Relaxed) {
+            return;
+        }
+        let tid = unsafe { crate::Tcb::current() }
+            .map(|t| (t.os_specific.thread_fd().as_raw_fd() & !syscall::UPPER_FDTBL_TAG) as u64)
+            .unwrap_or(0);
+        let prev = OWNER[idx].swap(site << 32 | tid, Ordering::Relaxed);
+        // kernel slot must be vacant: F_GETFL on a vacant slot is EBADF without touching any scheme.
+        let r = unsafe { syscall::syscall3(syscall::SYS_FCNTL, out, syscall::F_GETFL, 0) };
+        if matches!(r, Err(ref e) if e.errno == syscall::EBADF) {
+            return;
+        }
+        if LOGGED.fetch_add(1, Ordering::Relaxed) >= 300 {
+            return;
+        }
+        let pid = crate::current_proc_fd().as_raw_fd() & !syscall::UPPER_FDTBL_TAG;
+        log(&alloc::format!(
+            "FDPROBE: upper idx {idx} occupied in the kernel at reservation ({r:?}); now site {site} thread {tid}; last owner site {} thread {} (procfd {pid})\n",
+            prev >> 32,
+            prev & 0xffff_ffff
+        ));
+    }
+
+    fn log(msg: &str) {
+        let mut fd = DBG_FD.load(Ordering::Relaxed);
+        if fd == usize::MAX {
+            if IN_PROBE.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let opened = crate::current_namespace_fd().and_then(|ns| {
+                super::openat_into_upper(ns, "/scheme/debug/no-preserve", syscall::O_WRONLY | syscall::O_CLOEXEC, 0)
+            });
+            IN_PROBE.store(false, Ordering::Relaxed);
+            fd = opened.unwrap_or(2);
+            DBG_FD.store(fd, Ordering::Relaxed);
+        }
+        let _ = syscall::write(fd, msg.as_bytes());
+    }
+}
+
 pub fn openat_into_upper<T: AsRef<str>>(
     fd: usize,
     path: T,
@@ -983,6 +1042,7 @@ pub fn openat_into_upper<T: AsRef<str>>(
         fdtbl_guard.insert_upper(flags, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(1, out);
 
     let res = syscall::openat_into(fd, out, path, flags, fcntl_flags);
 
@@ -1004,6 +1064,7 @@ pub fn dup_into_upper(fd: usize, buf: &[u8]) -> Result<usize> {
         fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(2, out);
 
     let res = unsafe {
         syscall::syscall4(
@@ -1042,6 +1103,7 @@ pub fn dup_into_upper_snapshot(
         fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(3, out);
 
     // Quiesce the process for the snapshot: take the file-table spinlocks, then the heap lock (the order every
     // other thread uses: file table, then malloc), so that no other thread holds either at the instant the kernel
@@ -1090,6 +1152,7 @@ pub fn dup_into_upper_raw(fd: usize, buf: &[u8]) -> Result<usize> {
         fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(4, out);
 
     let res = unsafe {
         syscall::syscall4(
