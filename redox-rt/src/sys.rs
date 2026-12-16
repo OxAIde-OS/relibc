@@ -984,6 +984,16 @@ pub mod fdprobe {
     static IN_PROBE: AtomicBool = AtomicBool::new(false);
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static FREED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+    /// Called when an upper index is released in the user table: remember the sys.rs/proc.rs line and thread.
+    pub fn freed(idx: usize, line: u32) {
+        if idx < N {
+            let marker = 0u8;
+            let tid = ((&marker as *const u8 as usize) >> 16) as u64 & 0xffff;
+            FREED[idx].store((line as u64) << 16 | tid, Ordering::Relaxed);
+        }
+    }
 
     /// Sites: 1 openat_into_upper, 2 dup_into_upper, 3 dup_into_upper_snapshot (fork), 4 dup_into_upper_raw, 5 fcntl(F_DUPFD upper)
     pub fn reserve(site: u64, out: usize) {
@@ -1005,7 +1015,9 @@ pub mod fdprobe {
             return;
         }
         log(&alloc::format!(
-            "FDPROBE: upper idx {idx} occupied in the kernel at reservation ({r:?}); now site {site} thread {tid}; last owner site {} thread {}\n",
+            "FDPROBE: upper idx {idx} occupied in the kernel at reservation ({r:?}); now site {site} thread {tid}; last freed by line {} thread {}; last owner site {} thread {}\n",
+            FREED[idx].load(Ordering::Relaxed) >> 16,
+            FREED[idx].load(Ordering::Relaxed) & 0xffff,
             prev >> 32,
             prev & 0xffff_ffff
         ));
@@ -1539,10 +1551,12 @@ impl FdTblInner {
         Ok(cnt)
     }
 
+    #[track_caller]
     pub fn remove(&mut self, fd: usize) -> Result<()> {
         if Self::is_upper(fd) {
             let handle = Self::strip_tags(fd);
             if self.upper_fdtbl.remove(handle).is_some() {
+                fdprobe::freed(handle, core::panic::Location::caller().line());
                 self.active_count -= 1;
                 Ok(())
             } else {
