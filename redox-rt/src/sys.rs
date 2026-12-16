@@ -986,6 +986,12 @@ pub mod fdprobe {
     static SEEN: AtomicUsize = AtomicUsize::new(0);
     static FREED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
+    pub fn stale_close(fd: usize) {
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 300 {
+            log(&alloc::format!("FDPROBE: close(upper {}) got EBADF (stale or double close, user table left alone)\n", fd & !syscall::UPPER_FDTBL_TAG));
+        }
+    }
+
     /// Called when an upper index is released in the user table: remember the sys.rs/proc.rs line and thread.
     pub fn freed(idx: usize, line: u32) {
         if idx < N {
@@ -1199,9 +1205,16 @@ pub fn close(fd: usize) -> Result<usize> {
 
     let res = unsafe { syscall::syscall1(syscall::SYS_CLOSE, fd) };
 
-    if res.is_ok() || res.err().is_some_and(|e| e.errno == EBADF) {
+    // Only a successful kernel close releases the index in the user table. EBADF used to release it too, but a
+    // stale/double close of an index that ANOTHER thread has just reserved (user table: occupied, kernel slot: not
+    // inserted yet) then freed that thread's reservation: the thread's openat_into/dup_into still succeeded, the next
+    // reservation of the same index found the kernel slot occupied and silently replaced a live file (errno 9/22/95
+    // in fork, old-tracker#36; found with fdprobe).
+    if res.is_ok() {
         let mut guard = current_filetable().inner.lock();
         let _ = guard.remove(fd);
+    } else if fd & syscall::UPPER_FDTBL_TAG != 0 && res.err().is_some_and(|e| e.errno == EBADF) {
+        fdprobe::stale_close(fd);
     }
 
     res
@@ -1210,9 +1223,16 @@ pub fn close(fd: usize) -> Result<usize> {
 pub fn close_raw(fd: usize) -> Result<usize> {
     let res = unsafe { syscall::syscall1(syscall::SYS_CLOSE, fd) };
 
-    if res.is_ok() || res.err().is_some_and(|e| e.errno == EBADF) {
+    // Only a successful kernel close releases the index in the user table. EBADF used to release it too, but a
+    // stale/double close of an index that ANOTHER thread has just reserved (user table: occupied, kernel slot: not
+    // inserted yet) then freed that thread's reservation: the thread's openat_into/dup_into still succeeded, the next
+    // reservation of the same index found the kernel slot occupied and silently replaced a live file (errno 9/22/95
+    // in fork, old-tracker#36; found with fdprobe).
+    if res.is_ok() {
         let mut guard = current_filetable().inner.lock();
         let _ = guard.remove(fd);
+    } else if fd & syscall::UPPER_FDTBL_TAG != 0 && res.err().is_some_and(|e| e.errno == EBADF) {
+        fdprobe::stale_close(fd);
     }
 
     res
