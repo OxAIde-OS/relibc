@@ -983,6 +983,7 @@ pub mod fdprobe {
     static DBG_FD: AtomicUsize = AtomicUsize::new(usize::MAX);
     static IN_PROBE: AtomicBool = AtomicBool::new(false);
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
 
     /// Sites: 1 openat_into_upper, 2 dup_into_upper, 3 dup_into_upper_snapshot (fork), 4 dup_into_upper_raw, 5 fcntl(F_DUPFD upper)
     pub fn reserve(site: u64, out: usize) {
@@ -993,6 +994,7 @@ pub mod fdprobe {
         // thread id substitute that works before TLS exists: threads have distinct stacks
         let marker = 0u8;
         let tid = ((&marker as *const u8 as usize) >> 16) as u64 & 0xffff_ffff;
+        SEEN.fetch_add(1, Ordering::Relaxed);
         let prev = OWNER[idx].swap(site << 32 | tid, Ordering::Relaxed);
         // kernel slot must be vacant: F_GETFL on a vacant slot is EBADF without touching any scheme.
         let r = unsafe { syscall::syscall3(syscall::SYS_FCNTL, out, syscall::F_GETFL, 0) };
@@ -1010,6 +1012,12 @@ pub mod fdprobe {
     }
 
     fn log(msg: &str) {
+        // Always to stderr first (initfs processes: stderr is the kernel debug scheme). Opening /scheme/debug needs a
+        // working namespace fd, which early processes (init, redoxfs) do not have yet: only try it later in a process's life.
+        let _ = syscall::write(2, msg.as_bytes());
+        if SEEN.load(Ordering::Relaxed) < 400 {
+            return;
+        }
         let mut fd = DBG_FD.load(Ordering::Relaxed);
         if fd == usize::MAX {
             if IN_PROBE.swap(true, Ordering::Relaxed) {
@@ -1022,7 +1030,9 @@ pub mod fdprobe {
             fd = opened.unwrap_or(2);
             DBG_FD.store(fd, Ordering::Relaxed);
         }
-        let _ = syscall::write(fd, msg.as_bytes());
+        if fd != 2 {
+            let _ = syscall::write(fd, msg.as_bytes());
+        }
     }
 }
 
