@@ -66,11 +66,20 @@ pub unsafe fn exit_this_thread_inner(
     stack_size: usize,
     status_fd: FdGuard<true>,
 ) -> ! {
-    let mut buf = [0; size_of::<usize>() * 3];
+    // The write kills this thread, so the fd can never be closed afterwards. Release its user-table index now and
+    // pass the fd to the kernel, which drops the kernel-side table entry and the proc-scheme handle (they kept the
+    // dead Context and one fd slot per exited thread alive for the life of the process, old-tracker#36). The
+    // kernel only removes the entry if it still is this very handle (the index may be reused in the meantime).
+    let fd = status_fd.take();
+    {
+        let mut guard = crate::current_filetable().inner.lock();
+        let _ = guard.remove(fd);
+    }
+    let mut buf = [0; size_of::<usize>() * 4];
     plain::slice_from_mut_bytes(&mut buf)
         .unwrap()
-        .copy_from_slice(&[usize::MAX, stack_base as usize, stack_size]);
+        .copy_from_slice(&[usize::MAX, stack_base as usize, stack_size, fd]);
     // TODO: SYS_CALL w/CONSUME
-    status_fd.write(&buf).unwrap();
+    syscall::write(fd, &buf).unwrap();
     unreachable!()
 }
