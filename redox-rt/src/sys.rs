@@ -1120,7 +1120,13 @@ pub fn close(fd: usize) -> Result<usize> {
     // inserted yet) then freed that thread's reservation: the thread's openat_into/dup_into still succeeded, the next
     // reservation of the same index found the kernel slot occupied and silently replaced a live file (errno 9/22/95
     // in fork, old-tracker#36; found with fdprobe).
-    if res.is_ok() {
+    //
+    // Only for UPPER indices, though: a lower fd that the kernel moved out of this table behind our back
+    // (redox-scheme closes the fd after every ResponseWithFd, OtherScheme replies) legitimately gets EBADF here, and
+    // its index must still be released or every such reply leaks one lower index (old-tracker#46).
+    if res.is_ok()
+        || (fd & syscall::UPPER_FDTBL_TAG == 0 && res.err().is_some_and(|e| e.errno == EBADF))
+    {
         let mut guard = current_filetable().inner.lock();
         let _ = guard.remove(fd);
     }
@@ -1136,7 +1142,13 @@ pub fn close_raw(fd: usize) -> Result<usize> {
     // inserted yet) then freed that thread's reservation: the thread's openat_into/dup_into still succeeded, the next
     // reservation of the same index found the kernel slot occupied and silently replaced a live file (errno 9/22/95
     // in fork, old-tracker#36; found with fdprobe).
-    if res.is_ok() {
+    //
+    // Only for UPPER indices, though: a lower fd that the kernel moved out of this table behind our back
+    // (redox-scheme closes the fd after every ResponseWithFd, OtherScheme replies) legitimately gets EBADF here, and
+    // its index must still be released or every such reply leaks one lower index (old-tracker#46).
+    if res.is_ok()
+        || (fd & syscall::UPPER_FDTBL_TAG == 0 && res.err().is_some_and(|e| e.errno == EBADF))
+    {
         let mut guard = current_filetable().inner.lock();
         let _ = guard.remove(fd);
     }
