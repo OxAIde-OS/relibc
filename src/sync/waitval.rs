@@ -29,7 +29,8 @@ impl<T> Waitval<T> {
     pub unsafe fn post(&self, value: T) {
         unsafe { self.value.get().write(MaybeUninit::new(value)) };
         self.state.store(1, Ordering::Release);
-        crate::sync::futex_wake(&self.state, i32::MAX);
+        // The joiner may unmap this memory (the thread's TCB page) the moment it sees state == 1, before this wake runs.
+        crate::sync::futex_wake_freed_ok(&self.state, i32::MAX);
     }
 
     pub fn wait(&self) -> &T {

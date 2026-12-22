@@ -724,13 +724,15 @@ pub fn fdcntl(
     }
     let _siglock = tmp_disable_signals();
 
+    // Lock order everywhere else is `inner` then `fd`; taking `fd` first (and `inner` again below while
+    // still holding `fd`) is an ABBA deadlock between two threads doing open/dup and dup2/move: both
+    // spin forever in these (spin-only) mutexes (old-tracker#36, tcowd threads all spinning).
+    let mut fdtbl_guard = current_filetable().inner.lock();
     let fd_guard = current_filetable().fd.lock();
     let mut old_flags = None;
     let out;
 
     {
-        let mut fdtbl_guard = current_filetable().inner.lock();
-
         let _ = fdtbl_guard.get_fd_flags(fd)?;
 
         out = match cmd {
@@ -776,8 +778,6 @@ pub fn fdcntl(
             &[cmd as u64],
         )
     };
-
-    let mut fdtbl_guard = current_filetable().inner.lock();
 
     if res.is_err() {
         match cmd {
@@ -924,6 +924,9 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize> {
             }
         };
 
+        if out & syscall::UPPER_FDTBL_TAG != 0 {
+            fdprobe::reserve(5, out);
+        }
         let res = unsafe {
             syscall::syscall4(
                 syscall::SYS_DUP_INTO,
@@ -968,6 +971,96 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize> {
     unsafe { syscall::syscall3(syscall::SYS_FCNTL, fd, cmd, arg) }
 }
 
+
+/// Upper-fd ownership probe (old-tracker#36, ARM's fork errno 9/22/95): every upper index is reserved in the user table
+/// and only later inserted into the kernel table (a plain replace). If the kernel slot is already occupied when we reserve
+/// it, some path freed/handed out an index while the kernel still owns it: log who reserved it last (call site + thread)
+/// and who reserves it now, to the kernel log (/scheme/debug). Never aborts.
+pub mod fdprobe {
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    const N: usize = 8192;
+    static OWNER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static DBG_FD: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static IN_PROBE: AtomicBool = AtomicBool::new(false);
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    pub fn enable() {
+        ENABLED.store(true, Ordering::Relaxed);
+    }
+    static FREED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+    pub fn stale_close(fd: usize) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 300 {
+            log(&alloc::format!("FDPROBE: close(upper {}) got EBADF (stale or double close, user table left alone)\n", fd & !syscall::UPPER_FDTBL_TAG));
+        }
+    }
+
+    /// Called when an upper index is released in the user table: remember the sys.rs/proc.rs line and thread.
+    pub fn freed(idx: usize, line: u32) {
+        if idx < N {
+            let marker = 0u8;
+            let tid = ((&marker as *const u8 as usize) >> 16) as u64 & 0xffff;
+            FREED[idx].store((line as u64) << 16 | tid, Ordering::Relaxed);
+        }
+    }
+
+    /// Sites: 1 openat_into_upper, 2 dup_into_upper, 3 dup_into_upper_snapshot (fork), 4 dup_into_upper_raw, 5 fcntl(F_DUPFD upper)
+    pub fn reserve(site: u64, out: usize) {
+        let idx = out & !syscall::UPPER_FDTBL_TAG;
+        if !ENABLED.load(Ordering::Relaxed) || idx >= N || IN_PROBE.load(Ordering::Relaxed) {
+            return;
+        }
+        // thread id substitute that works before TLS exists: threads have distinct stacks
+        let marker = 0u8;
+        let tid = ((&marker as *const u8 as usize) >> 16) as u64 & 0xffff_ffff;
+        SEEN.fetch_add(1, Ordering::Relaxed);
+        let prev = OWNER[idx].swap(site << 32 | tid, Ordering::Relaxed);
+        // kernel slot must be vacant: F_GETFL on a vacant slot is EBADF without touching any scheme.
+        let r = unsafe { syscall::syscall3(syscall::SYS_FCNTL, out, syscall::F_GETFL, 0) };
+        if matches!(r, Err(ref e) if e.errno == syscall::EBADF) {
+            return;
+        }
+        if LOGGED.fetch_add(1, Ordering::Relaxed) >= 300 {
+            return;
+        }
+        log(&alloc::format!(
+            "FDPROBE: upper idx {idx} occupied in the kernel at reservation ({r:?}); now site {site} thread {tid}; last freed by line {} thread {}; last owner site {} thread {}\n",
+            FREED[idx].load(Ordering::Relaxed) >> 16,
+            FREED[idx].load(Ordering::Relaxed) & 0xffff,
+            prev >> 32,
+            prev & 0xffff_ffff
+        ));
+    }
+
+    fn log(msg: &str) {
+        // Always to stderr first (initfs processes: stderr is the kernel debug scheme). Opening /scheme/debug needs a
+        // working namespace fd, which early processes (init, redoxfs) do not have yet: only try it later in a process's life.
+        let _ = syscall::write(2, msg.as_bytes());
+        if SEEN.load(Ordering::Relaxed) < 400 {
+            return;
+        }
+        let mut fd = DBG_FD.load(Ordering::Relaxed);
+        if fd == usize::MAX {
+            if IN_PROBE.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let opened = crate::current_namespace_fd().and_then(|ns| {
+                super::openat_into_upper(ns, "/scheme/debug/no-preserve", syscall::O_WRONLY | super::O_CLOEXEC, 0)
+            });
+            IN_PROBE.store(false, Ordering::Relaxed);
+            fd = opened.unwrap_or(2);
+            DBG_FD.store(fd, Ordering::Relaxed);
+        }
+        if fd != 2 {
+            let _ = syscall::write(fd, msg.as_bytes());
+        }
+    }
+}
+
 pub fn openat_into_upper<T: AsRef<str>>(
     fd: usize,
     path: T,
@@ -983,6 +1076,7 @@ pub fn openat_into_upper<T: AsRef<str>>(
         fdtbl_guard.insert_upper(flags, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(1, out);
 
     let res = syscall::openat_into(fd, out, path, flags, fcntl_flags);
 
@@ -1004,6 +1098,7 @@ pub fn dup_into_upper(fd: usize, buf: &[u8]) -> Result<usize> {
         fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(2, out);
 
     let res = unsafe {
         syscall::syscall4(
@@ -1042,6 +1137,7 @@ pub fn dup_into_upper_snapshot(
         fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(3, out);
 
     // Quiesce the process for the snapshot: take the file-table spinlocks, then the heap lock (the order every
     // other thread uses: file table, then malloc), so that no other thread holds either at the instant the kernel
@@ -1090,6 +1186,7 @@ pub fn dup_into_upper_raw(fd: usize, buf: &[u8]) -> Result<usize> {
         fdtbl_guard.insert_upper(0, fd_guard.as_ref())?
     };
     let out = out_idx | syscall::UPPER_FDTBL_TAG;
+    fdprobe::reserve(4, out);
 
     let res = unsafe {
         syscall::syscall4(
@@ -1115,9 +1212,22 @@ pub fn close(fd: usize) -> Result<usize> {
 
     let res = unsafe { syscall::syscall1(syscall::SYS_CLOSE, fd) };
 
-    if res.is_ok() || res.err().is_some_and(|e| e.errno == EBADF) {
+    // Only a successful kernel close releases the index in the user table. EBADF used to release it too, but a
+    // stale/double close of an index that ANOTHER thread has just reserved (user table: occupied, kernel slot: not
+    // inserted yet) then freed that thread's reservation: the thread's openat_into/dup_into still succeeded, the next
+    // reservation of the same index found the kernel slot occupied and silently replaced a live file (errno 9/22/95
+    // in fork, old-tracker#36; found with fdprobe).
+    //
+    // Only for UPPER indices, though: a lower fd that the kernel moved out of this table behind our back
+    // (redox-scheme closes the fd after every ResponseWithFd, OtherScheme replies) legitimately gets EBADF here, and
+    // its index must still be released or every such reply leaks one lower index (old-tracker#46).
+    if res.is_ok()
+        || (fd & syscall::UPPER_FDTBL_TAG == 0 && res.err().is_some_and(|e| e.errno == EBADF))
+    {
         let mut guard = current_filetable().inner.lock();
         let _ = guard.remove(fd);
+    } else if fd & syscall::UPPER_FDTBL_TAG != 0 && res.err().is_some_and(|e| e.errno == EBADF) {
+        fdprobe::stale_close(fd);
     }
 
     res
@@ -1126,9 +1236,22 @@ pub fn close(fd: usize) -> Result<usize> {
 pub fn close_raw(fd: usize) -> Result<usize> {
     let res = unsafe { syscall::syscall1(syscall::SYS_CLOSE, fd) };
 
-    if res.is_ok() || res.err().is_some_and(|e| e.errno == EBADF) {
+    // Only a successful kernel close releases the index in the user table. EBADF used to release it too, but a
+    // stale/double close of an index that ANOTHER thread has just reserved (user table: occupied, kernel slot: not
+    // inserted yet) then freed that thread's reservation: the thread's openat_into/dup_into still succeeded, the next
+    // reservation of the same index found the kernel slot occupied and silently replaced a live file (errno 9/22/95
+    // in fork, old-tracker#36; found with fdprobe).
+    //
+    // Only for UPPER indices, though: a lower fd that the kernel moved out of this table behind our back
+    // (redox-scheme closes the fd after every ResponseWithFd, OtherScheme replies) legitimately gets EBADF here, and
+    // its index must still be released or every such reply leaks one lower index (old-tracker#46).
+    if res.is_ok()
+        || (fd & syscall::UPPER_FDTBL_TAG == 0 && res.err().is_some_and(|e| e.errno == EBADF))
+    {
         let mut guard = current_filetable().inner.lock();
         let _ = guard.remove(fd);
+    } else if fd & syscall::UPPER_FDTBL_TAG != 0 && res.err().is_some_and(|e| e.errno == EBADF) {
+        fdprobe::stale_close(fd);
     }
 
     res
@@ -1467,10 +1590,12 @@ impl FdTblInner {
         Ok(cnt)
     }
 
+    #[track_caller]
     pub fn remove(&mut self, fd: usize) -> Result<()> {
         if Self::is_upper(fd) {
             let handle = Self::strip_tags(fd);
             if self.upper_fdtbl.remove(handle).is_some() {
+                fdprobe::freed(handle, core::panic::Location::caller().line());
                 self.active_count -= 1;
                 Ok(())
             } else {

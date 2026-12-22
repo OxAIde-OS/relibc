@@ -20,7 +20,7 @@ pub use self::{
 use crate::{
     error::Errno,
     header::{
-        errno::{EAGAIN, EINTR, ETIMEDOUT},
+        errno::{EAGAIN, EFAULT, EINTR, ETIMEDOUT},
         time::timespec,
     },
     out::Out,
@@ -119,6 +119,17 @@ pub unsafe fn futex_wait_ptr<T: FutexTy>(
 }
 pub fn futex_wake(atomic: &impl FutexAtomicTy, n: i32) -> usize {
     unsafe { futex_wake_ptr(atomic.ptr(), n) }
+}
+/// Like `futex_wake`, for a futex word whose memory the (only) waiter may free as soon as it observes the value
+/// stored before this call (`Waitval::post`: `pthread_join` unmaps the exited thread's TCB page right after it sees
+/// the posted state). EFAULT then means the word is already gone, so nobody can still be waiting on it: 0 woken.
+/// Every other error stays fatal, and ordinary wakes keep treating EFAULT as a bug (old-tracker#45).
+pub fn futex_wake_freed_ok(atomic: &impl FutexAtomicTy, n: i32) -> usize {
+    match unsafe { Sys::futex_wake(atomic.ptr().cast(), n as u32) } {
+        Ok(woken) => woken as usize,
+        Err(Errno(EFAULT)) => 0,
+        Err(err) => panic!("futex_wake failed: {err:?}"),
+    }
 }
 pub fn futex_wait<T: FutexAtomicTy>(
     atomic: &T,

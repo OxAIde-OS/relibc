@@ -83,6 +83,11 @@ mod iotrace;
 pub fn iotrace_arm() {
     iotrace::arm()
 }
+pub use iotrace::AllocGuard as IotraceAllocGuard;
+#[inline]
+pub fn iotrace_alloc_guard() -> IotraceAllocGuard {
+    iotrace::AllocGuard::new()
+}
 mod libredox;
 pub(crate) mod path;
 mod poll;

@@ -4,12 +4,35 @@
 //! close lines carry the bytes read through that fd. Lines are buffered in RAM and flushed at ~0.5 s, when the
 //! buffer is large, at exit, before exec and before fork. Disabled: one relaxed atomic load per call.
 //! Never blocks: a busy trace lock (another thread, or re-entry from the allocator) just drops the event.
+//! Never allocates while the allocator is running: the allocator's system calls (mmap/mremap/munmap of the heap,
+//! made with the heap lock held) are traced too, and recording them allocates (String/Vec), which would wait for
+//! the heap lock the same thread already holds (Servo #5 startup hang). `AllocGuard` (taken by the allocator
+//! around those calls) makes `on()` and every recording path drop the event instead.
 
 use alloc::{string::String, vec::Vec};
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
+
+/// Number of threads currently inside the allocator's system calls (see `AllocGuard`).
+static IN_ALLOC: AtomicU32 = AtomicU32::new(0);
+
+/// Held by the allocator around the system calls it makes with the heap lock taken.
+pub struct AllocGuard(());
+impl AllocGuard {
+    #[inline]
+    pub fn new() -> Self {
+        IN_ALLOC.fetch_add(1, Ordering::SeqCst);
+        AllocGuard(())
+    }
+}
+impl Drop for AllocGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_ALLOC.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 static MODE: AtomicU8 = AtomicU8::new(0); // 0 undecided, 1 off, 2 on
 /// Set once relibc is initialised (TLS, relocations): before that the dynamic loader must not touch `environ`
@@ -22,8 +45,12 @@ pub fn arm() {
 static LOCK: AtomicBool = AtomicBool::new(false);
 static mut ST: Option<State> = None;
 
+const PREFIX_MAX: usize = 192;
+
 struct State {
-    prefix: String,
+    /// Copy of the SP3_IOTRACE value (a fixed buffer: initialising the trace must not allocate).
+    prefix: [u8; PREFIX_MAX],
+    prefix_len: usize,
     buf: String,
     last_flush_ms: u64,
     hdr_pid: i32,
@@ -38,7 +65,7 @@ pub fn now_us() -> u64 {
 
 #[inline]
 pub fn on() -> bool {
-    if !READY.load(Ordering::Acquire) {
+    if !READY.load(Ordering::Acquire) || IN_ALLOC.load(Ordering::Relaxed) != 0 {
         return false;
     }
     match MODE.load(Ordering::Relaxed) {
@@ -75,17 +102,17 @@ fn init() -> bool {
             MODE.store(1, Ordering::Relaxed);
             return false;
         };
-        let prefix = match core::str::from_utf8(found) {
-            Ok(s) => String::from(s),
-            Err(_) => {
-                MODE.store(1, Ordering::Relaxed);
-                return false;
-            }
-        };
+        if core::str::from_utf8(found).is_err() || found.len() > PREFIX_MAX {
+            MODE.store(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut prefix = [0u8; PREFIX_MAX];
+        prefix[..found.len()].copy_from_slice(found);
+        let prefix_len = found.len();
         if LOCK.swap(true, Ordering::Acquire) {
             return false;
         }
-        ST = Some(State { prefix, buf: String::new(), last_flush_ms: 0, hdr_pid: -1, fds: Vec::new() });
+        ST = Some(State { prefix, prefix_len, buf: String::new(), last_flush_ms: 0, hdr_pid: -1, fds: Vec::new() });
         LOCK.store(false, Ordering::Release);
         MODE.store(2, Ordering::Release);
     }
@@ -93,6 +120,9 @@ fn init() -> bool {
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    if IN_ALLOC.load(Ordering::SeqCst) != 0 {
+        return None;
+    }
     if LOCK.swap(true, Ordering::Acquire) {
         return None;
     }
@@ -125,7 +155,7 @@ fn flush_state(st: &mut State, force_hdr: bool) {
     }
     out.push_str(&st.buf);
     st.buf.clear();
-    let path = alloc::format!("{}.{}", st.prefix, pid);
+    let path = alloc::format!("{}.{}", core::str::from_utf8(&st.prefix[..st.prefix_len]).unwrap_or("iotrace"), pid);
     if let Ok(fd) = redox_rt::sys::open(
         path.as_str(),
         { use crate::header::fcntl::*; (O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC) as usize | 0o644 },

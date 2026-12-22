@@ -343,6 +343,14 @@ unsafe fn dealloc_thread(thread: &Pthread) {
     }
     #[cfg(target_os = "redox")]
     unsafe {
+        // The thread's own context handle (`new_thr_fd`, an entry of the process's shared fd table that the TCB's
+        // FdGuard would close, but the TCB page is unmapped below without running its destructor) was never
+        // closed: every exited thread kept its Context alive in the kernel (~1.1 KB of kernel heap per thread,
+        // old-tracker#36). The exiting thread dup'ed the status handle it needs before it posted its waitval.
+        let thread_fd = thread.os_tid.get().read().thread_fd;
+        if thread_fd != 0 {
+            let _ = redox_rt::sys::close(thread_fd);
+        }
         let tcb = thread.tcb_selfref.get().read();
         if !tcb.is_null() {
             loop {
