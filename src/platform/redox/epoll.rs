@@ -15,23 +15,27 @@ use alloc::collections::BTreeMap;
 use core::{mem, ptr, slice};
 use syscall::{data::Event, flag::EVENT_READ};
 
-/// Registrations made through epoll_ctl: (epfd, fd) -> data, plus a marker (epfd, usize::MAX) for every
-/// epoll fd this process image has used.
+/// State of every fd passed to epoll_ctl: Some(data) = registered with that token, None = deleted.
 ///
 /// A Redox event queue keeps events that were already triggered when the fd is unregistered, so
 /// epoll_wait could return an event for a registration epoll_ctl(DEL) had removed. Linux never does
 /// that, and callers (tokio frees the ScheduledIo behind the data pointer after deregistering) rely
 /// on it: servoshell crashed in ScheduledIo::wake on freed memory (#5). Such events are dropped here.
-static REGISTRATIONS: Mutex<BTreeMap<(usize, usize), usize>> = Mutex::new(BTreeMap::new());
-const EPFD_MARK: usize = usize::MAX;
+///
+/// Keyed by fd only, NOT by (epfd, fd): mio's Registry::try_clone dup()s the epoll fd, and tokio then
+/// registers sockets through the dup while waiting on the original, so the epfd number of a ctl and of
+/// the matching wait differ (a per-epfd map dropped every event: all Servo connects failed). An fd that
+/// epoll_ctl never saw passes through. Limitation: one fd registered in two epoll sets shares one entry.
+static REGISTRATIONS: Mutex<BTreeMap<usize, Option<usize>>> = Mutex::new(BTreeMap::new());
 
-/// Is this event for a registration that is still live (or on an epoll fd we know nothing about)?
-fn registration_live(epfd: usize, fd: usize, data: usize) -> bool {
-    let regs = REGISTRATIONS.lock();
-    if !regs.contains_key(&(epfd, EPFD_MARK)) {
-        return true;
+/// The data token to report for an event on `fd`, or None for a stale event (registration deleted).
+/// The kernel keeps the token of the FIRST registration of a (queue, fd) across MOD, so the event's
+/// own data can be outdated: report the latest epoll_ctl token.
+fn registered_data(fd: usize, event_data: usize) -> Option<usize> {
+    match REGISTRATIONS.lock().get(&fd) {
+        None => Some(event_data),
+        Some(entry) => *entry,
     }
-    regs.get(&(epfd, fd)) == Some(&data)
 }
 
 fn epoll_to_event_flags(epoll: c_uint) -> syscall::EventFlags {
@@ -97,11 +101,7 @@ impl Sys {
                     return Err(Errno(EINVAL));
                 };
                 let data: usize = event.data.into();
-                {
-                    let mut regs = REGISTRATIONS.lock();
-                    regs.insert((epfd, EPFD_MARK), 0);
-                    regs.insert((epfd, fd as usize), data);
-                }
+                let previous = REGISTRATIONS.lock().insert(fd as usize, Some(data));
                 if let Err(err) = redox_rt::sys::posix_write(
                     epfd,
                     &Event {
@@ -110,15 +110,17 @@ impl Sys {
                         data,
                     },
                 ) {
-                    if op == EPOLL_CTL_ADD {
-                        REGISTRATIONS.lock().remove(&(epfd, fd as usize));
-                    }
+                    let mut regs = REGISTRATIONS.lock();
+                    match previous {
+                        Some(p) => regs.insert(fd as usize, p),
+                        None => regs.remove(&(fd as usize)),
+                    };
                     return Err(err.into());
                 }
             }
             EPOLL_CTL_DEL => {
                 // forget it first: events already queued for it must not be returned any more
-                REGISTRATIONS.lock().remove(&(epfd, fd as usize));
+                REGISTRATIONS.lock().insert(fd as usize, None);
                 redox_rt::sys::posix_write(
                     epfd,
                     &Event {
@@ -189,14 +191,14 @@ impl Sys {
                     }
                     // Redox queues are edge-style: drop events whose data another reader already
                     // consumed (exact for unix sockets, see readiness.rs).
-                    if !registration_live(epfd, event.id, event.data) {
+                    let Some(data) = registered_data(event.id, event.data) else {
                         continue;
-                    }
+                    };
                     if !super::readiness::currently_ready(event.id, event.flags) {
                         continue;
                     }
                     let new_event =
-                        epoll_event::new(event_flags_to_epoll(event.flags), event.data.into());
+                        epoll_event::new(event_flags_to_epoll(event.flags), data.into());
                     events_ptr.add(count).write(new_event);
                     count += 1;
                 }
@@ -214,12 +216,7 @@ impl Sys {
 impl PalEpoll for Sys {
     fn epoll_create1(flags: c_int) -> Result<c_int, Errno> {
         match redox_rt::sys::open("/scheme/event", (O_RDWR | flags) as usize) {
-            Ok(fd) => {
-                // a reused fd number must not inherit the registrations of a closed queue
-                let mut regs = REGISTRATIONS.lock();
-                regs.retain(|&(e, _), _| e != fd as usize);
-                Ok(fd as c_int)
-            }
+            Ok(fd) => Ok(fd as c_int),
             Err(e) => Err(Errno::from(e)),
         }
     }
