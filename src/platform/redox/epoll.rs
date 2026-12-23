@@ -10,8 +10,29 @@ use crate::{
     error::Errno,
     header::{bits_sigset_t::sigset_t, errno::*, fcntl::*, sys_epoll::*},
 };
+use crate::sync::Mutex;
+use alloc::collections::BTreeMap;
 use core::{mem, ptr, slice};
 use syscall::{data::Event, flag::EVENT_READ};
+
+/// Registrations made through epoll_ctl: (epfd, fd) -> data, plus a marker (epfd, usize::MAX) for every
+/// epoll fd this process image has used.
+///
+/// A Redox event queue keeps events that were already triggered when the fd is unregistered, so
+/// epoll_wait could return an event for a registration epoll_ctl(DEL) had removed. Linux never does
+/// that, and callers (tokio frees the ScheduledIo behind the data pointer after deregistering) rely
+/// on it: servoshell crashed in ScheduledIo::wake on freed memory (#5). Such events are dropped here.
+static REGISTRATIONS: Mutex<BTreeMap<(usize, usize), usize>> = Mutex::new(BTreeMap::new());
+const EPFD_MARK: usize = usize::MAX;
+
+/// Is this event for a registration that is still live (or on an epoll fd we know nothing about)?
+fn registration_live(epfd: usize, fd: usize, data: usize) -> bool {
+    let regs = REGISTRATIONS.lock();
+    if !regs.contains_key(&(epfd, EPFD_MARK)) {
+        return true;
+    }
+    regs.get(&(epfd, fd)) == Some(&data)
+}
 
 fn epoll_to_event_flags(epoll: c_uint) -> syscall::EventFlags {
     let mut event_flags = syscall::EventFlags::empty();
@@ -75,16 +96,29 @@ impl Sys {
                 let Some(event) = event else {
                     return Err(Errno(EINVAL));
                 };
-                redox_rt::sys::posix_write(
+                let data: usize = event.data.into();
+                {
+                    let mut regs = REGISTRATIONS.lock();
+                    regs.insert((epfd, EPFD_MARK), 0);
+                    regs.insert((epfd, fd as usize), data);
+                }
+                if let Err(err) = redox_rt::sys::posix_write(
                     epfd,
                     &Event {
                         id: fd as usize,
                         flags: epoll_to_event_flags(event.events),
-                        data: event.data.into(),
+                        data,
                     },
-                )?;
+                ) {
+                    if op == EPOLL_CTL_ADD {
+                        REGISTRATIONS.lock().remove(&(epfd, fd as usize));
+                    }
+                    return Err(err.into());
+                }
             }
             EPOLL_CTL_DEL => {
+                // forget it first: events already queued for it must not be returned any more
+                REGISTRATIONS.lock().remove(&(epfd, fd as usize));
                 redox_rt::sys::posix_write(
                     epfd,
                     &Event {
@@ -155,6 +189,9 @@ impl Sys {
                     }
                     // Redox queues are edge-style: drop events whose data another reader already
                     // consumed (exact for unix sockets, see readiness.rs).
+                    if !registration_live(epfd, event.id, event.data) {
+                        continue;
+                    }
                     if !super::readiness::currently_ready(event.id, event.flags) {
                         continue;
                     }
@@ -177,7 +214,12 @@ impl Sys {
 impl PalEpoll for Sys {
     fn epoll_create1(flags: c_int) -> Result<c_int, Errno> {
         match redox_rt::sys::open("/scheme/event", (O_RDWR | flags) as usize) {
-            Ok(fd) => Ok(fd as c_int),
+            Ok(fd) => {
+                // a reused fd number must not inherit the registrations of a closed queue
+                let mut regs = REGISTRATIONS.lock();
+                regs.retain(|&(e, _), _| e != fd as usize);
+                Ok(fd as c_int)
+            }
             Err(e) => Err(Errno::from(e)),
         }
     }
