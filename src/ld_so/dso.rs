@@ -1632,6 +1632,8 @@ impl Drop for DSO {
             // dropped (e.g. failed to satisfy dependencies).
             unsafe {
                 self.run_fini();
+                // atexit handlers the library registered must not outlive its mapping
+                crate::cxa::__cxa_finalize_in_range(|addr| self.is_in_range(addr));
             }
         }
     }

@@ -74,6 +74,29 @@ pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
     }
 }
 
+/// Run and remove the atexit handlers that live in (or were registered by) a DSO that is being
+/// unloaded. Without this the handlers stay registered and `exit()` later jumps into unmapped
+/// memory (servoshell: crash into the liborbital range from relibc_start_v1, #5).
+pub unsafe fn __cxa_finalize_in_range(in_range: impl Fn(usize) -> bool) {
+    let mut todo = Vec::new();
+    {
+        let mut funcs = CXA_ATEXIT_FUNCS.lock();
+        for slot in funcs.iter_mut().rev() {
+            if let Some(entry) = slot.as_ref()
+                && (in_range(entry.func as usize) || in_range(entry.dso))
+                && let Some(entry_to_run) = slot.take()
+            {
+                todo.push(entry_to_run);
+            }
+        }
+        funcs.retain(Option::is_some);
+    }
+    // run without holding the lock: a handler may call atexit() itself
+    for entry in todo {
+        (entry.func)(entry.arg as *mut c_void);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __cxa_thread_atexit_impl(
     func: extern "C" fn(*mut c_void),
