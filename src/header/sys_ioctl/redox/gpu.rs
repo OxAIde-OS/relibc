@@ -24,6 +24,46 @@ mod layouts {
 }
 use layouts::{Count, MAX_ARRAY, MAX_CHAIN, Ptr};
 
+/// Layout tables of drivers other than i915 and the generic DRM core/syncobj table that every driver falls
+/// back to (daemon side: the drm-render crate). The i915 table stays in `layouts`.
+mod other {
+    use super::layouts::{Count, Layout, Ptr};
+    const fn p(at: usize, count: Count, elem: usize, nested: &'static [Ptr]) -> Ptr {
+        Ptr { at, count, elem, nested }
+    }
+    const fn l(nr: u8, size: usize, ptrs: &'static [Ptr]) -> Layout {
+        Layout { nr, size, ptrs }
+    }
+    pub mod generic {
+        use super::*;
+        include!("gpu_layouts_generic.rs");
+    }
+    pub mod nouveau {
+        use super::*;
+        include!("gpu_layouts_nouveau.rs");
+    }
+}
+
+/// The driver of a render node: `name` of `/scheme/gpu.<name>/renderD<N>`.
+fn driver_name(fd: c_int, buf: &mut [u8; 64]) -> &[u8] {
+    let n = syscall::fpath(fd as usize, buf).map(|n| n.min(64)).unwrap_or(0);
+    let p = &buf[..n];
+    let rest = p.strip_prefix(b"/scheme/gpu.").or_else(|| p.strip_prefix(b"gpu.")).unwrap_or(&[]);
+    let end = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The layout of ioctl `nr`/`size` on a render node of `driver`: the driver's own table first, then the generic
+/// one. An unknown driver gets only the generic table.
+fn lookup(driver: &[u8], nr: u8, size: usize) -> Option<&'static layouts::Layout> {
+    let own = match driver {
+        b"i915" => layouts::layout(nr, size),
+        b"nouveau" => other::nouveau::LAYOUTS.iter().find(|l| l.nr == nr && l.size == size),
+        _ => None,
+    };
+    own.or_else(|| other::generic::LAYOUTS.iter().find(|l| l.nr == nr && l.size == size))
+}
+
 /// Whether `fd` is a render node served by a Redox GPU daemon.
 pub fn is_render_node(fd: c_int) -> bool {
     let mut buf = [0u8; 64];
@@ -179,7 +219,8 @@ pub unsafe fn ioctl(fd: c_int, request: c_ulong, out: *mut c_void) -> Result<c_i
         (0x2e, 12) | (0xc2, 16) if !out.is_null() => return unsafe { fd_ioctl(fd, request, out, size, false) },
         _ => {}
     }
-    let Some(layout) = layouts::layout(nr, size) else {
+    let mut name = [0u8; 64];
+    let Some(layout) = lookup(driver_name(fd, &mut name), nr, size) else {
         return Err(Errno(ENOTTY));
     };
     if out.is_null() {
