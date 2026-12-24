@@ -104,7 +104,7 @@ static QUAR: Mutex<Quarantine> = Mutex::new(Quarantine {
 fn report(msg: &str, p: usize, extra: usize) -> ! {
     let mut buf = [0u8; 160];
     let mut n = 0;
-    let mut put = |bytes: &[u8], buf: &mut [u8; 160], n: &mut usize| {
+    let put = |bytes: &[u8], buf: &mut [u8; 160], n: &mut usize| {
         for &b in bytes {
             if *n < buf.len() {
                 buf[*n] = b;
@@ -132,7 +132,7 @@ fn report(msg: &str, p: usize, extra: usize) -> ! {
     put(&h, &mut buf, &mut n);
     put(b"\n", &mut buf, &mut n);
     let _ = <crate::platform::Sys as crate::platform::Pal>::write(2, &buf[..n]);
-    unsafe { core::intrinsics::abort() }
+    core::intrinsics::abort()
 }
 
 unsafe fn raw_alloc_align(size: usize, align: usize) -> *mut c_void {
