@@ -53,9 +53,17 @@ fn driver_name(fd: c_int, buf: &mut [u8; 64]) -> &[u8] {
     &rest[..end]
 }
 
+/// DRM_NOUVEAU_NVIF (DRM_COMMAND_BASE + 7): variable-size, no pointers inside; sent opaque and read-write at the
+/// size the command carries. The table is keyed by (nr, size), so this one is a case of its own.
+const NOUVEAU_NVIF: u8 = 0x47;
+static NVIF_LAYOUT: layouts::Layout = layouts::Layout { nr: NOUVEAU_NVIF, size: 0, ptrs: &[] };
+
 /// The layout of ioctl `nr`/`size` on a render node of `driver`: the driver's own table first, then the generic
 /// one. An unknown driver gets only the generic table.
 fn lookup(driver: &[u8], nr: u8, size: usize) -> Option<&'static layouts::Layout> {
+    if driver == b"nouveau" && nr == NOUVEAU_NVIF {
+        return Some(&NVIF_LAYOUT);
+    }
     let own = match driver {
         b"i915" => layouts::layout(nr, size),
         b"nouveau" => other::nouveau::LAYOUTS.iter().find(|l| l.nr == nr && l.size == size),
