@@ -113,6 +113,35 @@ pub struct SiginfoAbi {
 }
 
 #[inline(always)]
+/// si_code for a fault signal raised by the aarch64 kernel from ESR_EL1.
+#[cfg(target_arch = "aarch64")]
+fn aarch64_fault_si_code(sig: usize, esr: usize) -> i32 {
+    let fsc = esr & 0x3f;
+    match sig {
+        // SEGV_MAPERR (translation fault) / SEGV_ACCERR
+        11 => {
+            if (0b000100..=0b000111).contains(&fsc) {
+                1
+            } else {
+                2
+            }
+        }
+        // BUS_ADRALN / BUS_OBJERR
+        7 => {
+            if (esr >> 26) & 0x3f == 0b100010 || (esr >> 26) & 0x3f == 0b100110 || fsc == 0b100001
+            {
+                1
+            } else {
+                3
+            }
+        }
+        // ILL_ILLOPC, TRAP_BRKPT, FPE_FLTINV
+        4 => 1,
+        5 => 1,
+        _ => 7,
+    }
+}
+
 unsafe fn inner(stack: &mut SigStack) {
     let os = unsafe { &Tcb::current().unwrap().os_specific };
 
@@ -220,10 +249,28 @@ unsafe fn inner(stack: &mut SigStack) {
     if sigaction.flags.contains(SigactionFlags::SIGINFO)
         && let Some(sigaction) = unsafe { handler.sigaction }
     {
+        // aarch64: the kernel leaves the ESR and the fault address (FAR, or the PC for
+        // undefined instructions and BRK) in the thread's sigcontrol when it raises a fault as a
+        // signal; consume them here (zero marks "no fault pending") for si_addr and si_code.
+        #[cfg(target_arch = "aarch64")]
+        let (fault_addr, fault_code) = {
+            let esr = os.control.saved_excp_code.get();
+            if esr != 0 && matches!(stack.sig_num, 4 | 5 | 7 | 8 | 11) {
+                os.control.saved_excp_code.set(0);
+                (
+                    os.control.saved_excp_addr.get() as *mut (),
+                    aarch64_fault_si_code(stack.sig_num as usize, esr),
+                )
+            } else {
+                (core::ptr::null_mut(), stack.sig_code as i32)
+            }
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let (fault_addr, fault_code) = (core::ptr::null_mut(), stack.sig_code as i32);
         let info = SiginfoAbi {
             si_signo: stack.sig_num as c_int,
-            si_addr: core::ptr::null_mut(),
-            si_code: stack.sig_code as i32,
+            si_addr: fault_addr,
+            si_code: fault_code,
             si_errno: 0,
             si_pid: sender_pid as i32,
             si_status: 0,
