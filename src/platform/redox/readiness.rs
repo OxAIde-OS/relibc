@@ -25,6 +25,13 @@ use crate::{
 #[thread_local]
 static SCRATCH_QUEUE: Cell<Option<(usize, pid_t)>> = Cell::new(None);
 
+/// Monotonic time in nanoseconds.
+pub(crate) fn now_ns() -> u64 {
+    let mut ts = timespec::default();
+    let _ = <Sys as Pal>::clock_gettime(CLOCK_MONOTONIC, Out::from_mut(&mut ts));
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 /// Monotonic time in milliseconds.
 pub(crate) fn now_ms() -> u64 {
     let mut ts = timespec::default();

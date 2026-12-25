@@ -25,12 +25,20 @@ impl Sys {
         timeout: c_int,
         sigmask: Option<&sigset_t>,
     ) -> Result<c_int> {
-        let started = super::readiness::now_ms();
+        let started = super::readiness::now_ns();
         loop {
+            // Remaining time rounded UP to whole ms from a ns clock: 0 only once the deadline really passed
+            // (a ms-floored clock ticking over made the first pass non-blocking, OxAIde-OS/relibc#8).
             let remaining = if timeout < 0 {
                 timeout
             } else {
-                (timeout as i64 - (super::readiness::now_ms() - started) as i64).max(0) as c_int
+                let total = timeout as u64 * 1_000_000;
+                let elapsed = super::readiness::now_ns().saturating_sub(started);
+                if elapsed >= total {
+                    0
+                } else {
+                    ((total - elapsed + 999_999) / 1_000_000) as c_int
+                }
             };
             let n = Self::redox_poll_once(fds, remaining, sigmask)?;
             if n == 0 {
