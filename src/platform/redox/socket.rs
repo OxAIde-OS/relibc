@@ -675,8 +675,16 @@ impl PalSocket for Sys {
                 let path_bytes = address_raw
                     .get(mem::offset_of!(sockaddr_un, sun_path)..)
                     .ok_or(Errno(EINVAL))?;
+                // Linux does not require the NUL inside addrlen (libdbus passes none): stop at the
+                // first NUL or the end, like bind() does.
+                let path_len = path_bytes
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(path_bytes.len());
+                let mut path_buf: Vec<u8> = path_bytes[..path_len].to_vec();
+                path_buf.push(0);
                 let path_cstr =
-                    CStr::from_chars_until_nul(path_bytes).map_err(|_| Errno(EINVAL))?;
+                    CStr::from_chars_until_nul(&path_buf).map_err(|_| Errno(EINVAL))?;
 
                 let socket_file_fd = Sys::open(path_cstr, fcntl::O_RDWR, 0)?;
                 let socket_file_fd = FdGuard::new(socket_file_fd as usize);
