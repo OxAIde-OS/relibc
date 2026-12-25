@@ -108,10 +108,13 @@ impl Sys {
     ) -> Result<usize, Errno> {
         const { assert!(mem::size_of::<epoll_event>() == mem::size_of::<Event>()) }
 
-        let started = super::readiness::now_ms();
+        let started = super::readiness::now_ns();
         loop {
             if timeout != -1 {
-                let remaining = (timeout as i64 - (super::readiness::now_ms() - started) as i64).max(0);
+                // rounded up from a ns clock (OxAIde-OS/relibc#8)
+                let total = timeout.max(0) as u64 * 1_000_000;
+                let elapsed = super::readiness::now_ns().saturating_sub(started);
+                let remaining = if elapsed >= total { 0 } else { (total - elapsed + 999_999) / 1_000_000 };
                 register_timeout(epfd, remaining as c_int)?;
             }
             let mut callback = || {
