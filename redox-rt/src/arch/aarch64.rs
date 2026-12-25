@@ -290,6 +290,7 @@ asmfunction!(__relibc_internal_sigentry: ["
     b 2f
 3:
     // A standard signal was sent to this thread, try clearing its bit.
+    mov x4, x1 // x4 := the thread word as loaded (pending | allowset); x5 is its address
     clz w1, w1
     mov x2, #31
     sub x1, x2, x1
@@ -304,8 +305,8 @@ asmfunction!(__relibc_internal_sigentry: ["
     lsl x3, x3, x1
     sub x4, x4, x3
 
-    // Try updating the mask
-    stxr w3, x1, [x5]
+    // Try updating the word: store the new word (x4), not the signal index
+    stxr w3, x4, [x5]
     cbnz w3, 1b
 
     str x2, [x0, #{tcb_sa_off} + {sa_tmp_id_inf}]
