@@ -75,9 +75,10 @@ pub(crate) fn currently_ready(fd: usize, flags: EventFlags) -> bool {
     // event through the scratch queue would also re-trigger the caller's own queue (the kernel triggers every
     // queue registered for the file when a registration is written) and so generate the next event to
     // validate: a self-sustaining storm. Only READ events can be stale.
-    if flags.contains(EventFlags::EVENT_WRITE) {
+    if flags.contains(EventFlags::EVENT_WRITE) && !flags.contains(EventFlags::EVENT_READ) {
         return true;
     }
+    // (a READ|WRITE event is still checked for staleness of its READ bit, only the WRITE bit is never validated)
     let want = flags & EventFlags::EVENT_READ;
     if want.is_empty() || !has_exact_fevent(fd) {
         return true;
