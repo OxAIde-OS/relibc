@@ -71,7 +71,14 @@ pub(crate) fn currently_ready(fd: usize, flags: EventFlags) -> bool {
     if flags.intersects(EventFlags::EVENT_HUP | EventFlags::EVENT_ERR) {
         return true;
     }
-    let want = flags & (EventFlags::EVENT_READ | EventFlags::EVENT_WRITE);
+    // A unix socket is always write-ready (udsd reports EVENT_WRITE whenever connected). Validating a WRITE
+    // event through the scratch queue would also re-trigger the caller's own queue (the kernel triggers every
+    // queue registered for the file when a registration is written) and so generate the next event to
+    // validate: a self-sustaining storm. Only READ events can be stale.
+    if flags.contains(EventFlags::EVENT_WRITE) {
+        return true;
+    }
+    let want = flags & EventFlags::EVENT_READ;
     if want.is_empty() || !has_exact_fevent(fd) {
         return true;
     }
