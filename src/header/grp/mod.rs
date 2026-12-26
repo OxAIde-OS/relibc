@@ -536,7 +536,10 @@ pub unsafe extern "C" fn getgrouplist(
 
         let _group_name = parts.next().unwrap_or("");
         let _group_password = parts.next().unwrap_or("");
-        let group_id = parts.next().unwrap_or("-1").parse::<c_int>().unwrap();
+        // A malformed line (missing or non-numeric gid) is skipped, it must not abort the caller.
+        let Ok(group_id) = parts.next().unwrap_or("").trim().parse::<c_int>() else {
+            continue;
+        };
         let members = parts
             .next()
             .unwrap_or("")
