@@ -174,6 +174,9 @@ impl Sys {
                 }
                 return Ok(valid);
             }
+            if tr {
+                trace::maybe_print(fds, timeout);
+            }
             // only stale events were reported: poll again for the remaining time
         }
     }
