@@ -1258,6 +1258,7 @@ pub fn close_raw(fd: usize) -> Result<usize> {
 }
 
 pub struct FdTbl {
+    /// File Table FD
     pub fd: Mutex<Option<FdGuardUpper>>,
     pub inner: Mutex<FdTblInner>,
 }

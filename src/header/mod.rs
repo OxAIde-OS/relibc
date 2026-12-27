@@ -144,13 +144,13 @@ pub mod signal;
 pub mod spawn;
 // TODO: stdalign.h (likely C implementation)
 pub mod stdarg;
-// stdatomic.h implemented in C
-// stdbool.h implemented in C
+// stdatomic.h (C implementation in include/ taken from GCC)
+// stdbool.h (C implementation in include/)
 pub mod stddef;
-// stdint.h implemented in C
+// stdint.h (C implementation in include/ taken from GCC)
 pub mod stdio;
 pub mod stdlib;
-// TODO: stdnoreturn.h (likely C implementation)
+// stdnoreturn.h (C implementation in include/)
 pub mod string;
 pub mod strings;
 // TODO: stropts.h (deprecated)
@@ -181,6 +181,7 @@ pub mod arch_x64_user;
 pub mod sys_procfs;
 pub mod sys_random;
 pub mod sys_syslog;
+pub mod sys_timerfd;
 pub mod sys_types;
 pub mod sys_types_extra;
 pub mod sys_uio;

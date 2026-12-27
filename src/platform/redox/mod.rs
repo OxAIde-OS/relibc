@@ -1,3 +1,4 @@
+use alloc::string::String;
 use core::{
     cell::Cell,
     convert::TryFrom,
@@ -11,6 +12,7 @@ use redox_protocols::protocol::{Rlimit, WaitFlags, wifstopped};
 use redox_rt::{
     RtTcb,
     signal::tmp_disable_signals,
+    sync::Mutex,
     sys::{Resugid, WaitpidTarget},
 };
 use syscall::{
@@ -26,6 +28,7 @@ use self::{
 use super::{Pal, Read, types::*};
 use crate::{
     c_str::CStr,
+    cxa,
     error::{Errno, Result},
     fs::File,
     header::{
@@ -63,7 +66,7 @@ use crate::{
         ERRNO,
         sys::{
             path::{CwdPath, to_cwd_path},
-            timer::{RlctTimer, TIMERS, timer_routine, timer_update_wake_time},
+            timer::{RlctTimer, TIMERS, TimerFd, timer_routine, timer_update_wake_time},
         },
     },
     pthread,
@@ -101,6 +104,9 @@ mod timer;
 static mut BRK_CUR: *mut c_void = ptr::null_mut();
 static mut BRK_END: *mut c_void = ptr::null_mut();
 
+/// TODO: This is badly designed, replace with fd-based tty
+pub static TTY: Mutex<Option<String>> = Mutex::new(None);
+
 const PAGE_SIZE: usize = 4096;
 fn round_up_to_page_size(val: usize) -> Option<usize> {
     val.checked_add(PAGE_SIZE)
@@ -116,9 +122,19 @@ fn cvt_uid(id: c_int) -> Result<Option<u32>> {
 
 static CLONE_LOCK: RwLock<()> = RwLock::new(());
 
-// TODO: close on thread exit?
 #[thread_local]
 static CACHED_RANDOM_FD: Cell<Option<[usize; 2]>> = Cell::new(None);
+
+extern "C" fn destruct_random_event(_: *mut c_void) {
+    if let Some([fd1, fd2]) = CACHED_RANDOM_FD.take() {
+        if let Err(e) = redox_rt::sys::close(fd1) {
+            log::warn!("destruct_random_event({}) did not succeed: {e:?}", fd1);
+        }
+        if let Err(e) = redox_rt::sys::close(fd2) {
+            log::warn!("destruct_random_event({}) did not succeed: {e:?}", fd2);
+        }
+    }
+}
 
 /// Redox syscall implementation of [`Pal`].
 pub struct Sys;
@@ -736,6 +752,11 @@ impl Pal for Sys {
                 ];
                 //TODO: different fd to save if /dev/random equivalent is used
                 CACHED_RANDOM_FD.set(Some(ep));
+                cxa::__cxa_thread_atexit_impl(
+                    destruct_random_event,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
                 ep
             }
         };
@@ -1827,6 +1848,23 @@ impl Pal for Sys {
         }
 
         Ok(())
+    }
+
+    fn timerfd_create(clock_id: clockid_t, flags: c_int) -> Result<c_int> {
+        TimerFd::create(clock_id, flags)
+    }
+
+    fn timerfd_gettime(fd: c_int) -> Result<itimerspec> {
+        TimerFd::gettime(fd)
+    }
+
+    fn timerfd_settime(
+        fd: c_int,
+        flags: c_int,
+        new_value: &itimerspec,
+        old_value: Option<Out<itimerspec>>,
+    ) -> Result<()> {
+        TimerFd::settime(fd, flags, new_value, old_value)
     }
 
     fn umask(mask: mode_t) -> mode_t {
