@@ -23,8 +23,20 @@ impl System {
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// While the heap lock is held, the I/O trace (Redox, SP3_IOTRACE) must not record the allocator's own system calls:
+/// recording allocates and would wait for the lock this thread holds.
+#[cfg(target_os = "redox")]
+#[inline]
+fn iotrace_guard() -> crate::platform::sys::IotraceAllocGuard {
+    crate::platform::sys::iotrace_alloc_guard()
+}
+#[cfg(not(target_os = "redox"))]
+#[inline]
+fn iotrace_guard() {}
+
 unsafe impl Allocator for System {
     fn alloc(&self, size: usize) -> (*mut u8, usize, u32) {
+        let _g = iotrace_guard();
         let Ok(addr) = (unsafe {
             Sys::mmap(
                 ptr::null_mut(),
@@ -41,6 +53,7 @@ unsafe impl Allocator for System {
     }
 
     fn remap(&self, ptr: *mut u8, oldsize: usize, newsize: usize, can_move: bool) -> *mut u8 {
+        let _g = iotrace_guard();
         let flags = if can_move { MREMAP_MAYMOVE } else { 0 };
         let Ok(ptr) =
             (unsafe { Sys::mremap(ptr.cast(), oldsize, newsize, flags, ptr::null_mut()) })
@@ -51,6 +64,7 @@ unsafe impl Allocator for System {
     }
 
     fn free_part(&self, ptr: *mut u8, oldsize: usize, newsize: usize) -> bool {
+        let _g = iotrace_guard();
         unsafe {
             if Sys::mremap(ptr.cast(), oldsize, newsize, 0, ptr::null_mut()).is_ok() {
                 return true;
@@ -60,6 +74,7 @@ unsafe impl Allocator for System {
     }
 
     fn free(&self, ptr: *mut u8, size: usize) -> bool {
+        let _g = iotrace_guard();
         unsafe { Sys::munmap(ptr.cast(), size).is_ok() }
     }
 

@@ -4,6 +4,7 @@ use redox_path::RedoxStr;
 use redox_protocols::protocol::{O_CLOEXEC, SocketCall};
 use redox_rt::{proc::FdGuard, signal::tmp_disable_signals};
 use syscall::{self, flag::*};
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::{
     super::{Pal, PalSignal, PalSocket, types::*},
@@ -18,8 +19,8 @@ use crate::{
         bits_safamily_t::sa_family_t,
         bits_ucred::ucred,
         errno::{
-            EAFNOSUPPORT, EDOM, EFAULT, EINVAL, EMSGSIZE, ENOMEM, ENOSYS, ENOTSOCK, EOPNOTSUPP,
-            EPIPE, EPROTONOSUPPORT,
+            EAFNOSUPPORT, EDOM, EFAULT, EINVAL, EIO, EMSGSIZE, ENOMEM, ENOSYS, ENOTCONN, ENOTSOCK,
+            EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
         },
         fcntl,
         netinet_in::{in_addr, in_port_t, sockaddr_in},
@@ -51,11 +52,9 @@ fn extract_sa_family(address_raw: &[u8]) -> Result<c_int> {
 fn bind_or_connect(op: SocketCall, socket: c_int, address_raw: &[u8]) -> Result<usize, Errno> {
     let path = match extract_sa_family(address_raw)? {
         AF_INET => {
-            if address_raw.len() != mem::size_of::<sockaddr_in>() {
+            let Ok(data) = sockaddr_in::ref_from_bytes(address_raw) else {
                 return Err(Errno(EINVAL));
-            }
-
-            let data: &sockaddr_in = plain::from_bytes(address_raw).unwrap();
+            };
             // NOTE: ne_bytes is *native* endian, as can be seen below with the indexing
             let addr = data.sin_addr.s_addr.to_ne_bytes();
 
@@ -103,70 +102,83 @@ pub fn bind_or_connect_into(
     Ok(0)
 }
 
-fn inner_af_unix(buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
-    let mut src_bytes = [0_u8; size_of::<sockaddr_un>()];
-    let src: &mut sockaddr_un = plain::from_mut_bytes(&mut src_bytes).unwrap();
+fn inner_af_unix(buf: &[u8], mut address_dst: Out<[u8]>) -> usize {
+    const PATH_OFF: usize = mem::offset_of!(sockaddr_un, sun_path);
+    const MAX_PATH: usize = size_of::<sockaddr_un>() - PATH_OFF;
+    const _: () = assert!(mem::offset_of!(sockaddr_un, sun_family) == 0);
+    const _: () = assert!(PATH_OFF == size_of::<c_ushort>());
 
-    src.sun_family = AF_UNIX as c_ushort;
+    let path_len = buf.len().min(MAX_PATH);
+    let Some([mut dst_a, mut dst_b]) = address_dst.split_at_checked(PATH_OFF) else {
+        return 0;
+    };
 
-    let src_to_copy = buf.len().min(src.sun_path.len());
-    // (assumes c_char is layout compatible with u8)
-    src.sun_path[..src_to_copy]
-        .copy_from_slice(plain::slice_from_bytes(&buf[..src_to_copy]).unwrap());
-    // sun_path[to_copy..] automatically zero-filled
+    let family = (AF_UNIX as sa_family_t).to_ne_bytes();
+    dst_a.copy_from_slice(&family);
+    if dst_b.len() == 0 {
+        return PATH_OFF;
+    }
 
-    let true_len = mem::offset_of!(sockaddr_un, sun_path) as socklen_t + src_to_copy as socklen_t;
+    let dst_len = dst_b.copy_common_length_from_slice(&buf);
+    let nul_len = if let Some(mut nul) = dst_b.get(dst_len) {
+        nul.write(0);
+        1
+    } else {
+        0
+    };
 
-    let dst_to_copy = address_dst.len().min(true_len as usize);
-    address_dst[..dst_to_copy].copy_from_slice(&src_bytes[..dst_to_copy]);
-
-    // On Linux the length includes the NUL terminator. While latest libstd
-    // handles platforms where it doesn't, as of writing Redox still uses a
-    // libstd version from before this fix.
-    true_len + 1
+    // On Linux the length includes the NUL terminator
+    PATH_OFF + path_len + nul_len
 }
 
 /// Copies address data bytes to address_dst, truncating if necessary, and always returns the
 /// length of the true value.
-fn inner_af_inet(local: bool, buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
-    // TODO: any unwrap here is the result of bugs from netstack, but prefer to recover with EIO if possible
+fn inner_af_inet(local: bool, buf: &[u8], mut address_dst: Out<[u8]>) -> Result<usize> {
+    // any error result in EIO because it is the result of bugs from netstack
     let mut parts = buf.split(|c| *c == b'/');
     if local {
         // Skip the remote part
         parts.next();
     }
-    // An unconnected/unbound socket (netstack's fpath is just "tcp:" or "/scheme/tcp/") has no address part at
-    // all: report the unspecified address instead of panicking (ssh calls getsockname right after socket(), #25).
-    let addr_part_opt = parts.next().filter(|p| !p.is_empty());
-    let Some(addr_part) = addr_part_opt else {
-        let ret = sockaddr_in {
-            sin_family: AF_INET as sa_family_t,
-            ..sockaddr_in::default()
-        };
-        let address_src = unsafe {
-            core::slice::from_raw_parts((&raw const ret).cast::<u8>(), size_of::<sockaddr_in>())
-        };
-        let to_copy = address_src.len().min(address_dst.len());
-        address_dst[..to_copy].copy_from_slice(&address_src[..to_copy]);
-        return size_of::<sockaddr_in>().try_into().unwrap();
+    let Some(mut unparsed_addr) = parts.next().filter(|p| !p.is_empty()).map(Vec::from) else {
+        if local {
+            // An unconnected/unbound socket (netstack's fpath is just "tcp:" or "/scheme/tcp/") has no
+            // address part: report the unspecified address (ssh calls getsockname right after socket(),
+            // OxAIde-OS/relibc#25).
+            let ret = sockaddr_in {
+                sin_family: AF_INET as sa_family_t,
+                ..sockaddr_in::default()
+            };
+            return Ok(address_dst.copy_common_length_from_slice(ret.as_bytes()));
+        }
+        log::warn!("inner_af_inet: missing address (local={local}, buf={buf:?})");
+        return Err(Errno(ENOTCONN));
     };
-    let mut unparsed_addr = Vec::from(addr_part);
 
-    let sep = memchr::memchr(b':', &unparsed_addr).expect("missing port");
+    let Some(sep) = memchr::memchr(b':', &unparsed_addr) else {
+        log::warn!("inner_af_inet: missing port (local={local}, buf={buf:?})");
+        return Err(Errno(EIO));
+    };
+
     let (raw_addr, rest) = unparsed_addr.split_at_mut(sep);
     let (colon, raw_port) = rest.split_at_mut(1);
-    let port = str::from_utf8(raw_port)
-        .expect("non-utf8 port")
-        .parse()
-        .expect("invalid port");
+    let Some(port) = str::from_utf8(raw_port)
+        .ok()
+        .and_then(|s| s.parse::<in_port_t>().ok())
+    else {
+        log::warn!("inner_af_inet: invalid port (local={local}, buf={buf:?})");
+        return Err(Errno(EIO));
+    };
 
     // Make address be followed by a NUL-byte
     colon[0] = b'\0';
 
     trace_log!("address: {:?}, port: {:?}", str::from_utf8(raw_addr), port);
 
-    let addr = inet_aton_inner(raw_addr)
-        .expect("inet_aton might be broken, failed to parse netstack address");
+    let Ok(addr) = inet_aton_inner(raw_addr) else {
+        log::warn!("inner_af_inet: invalid addr (local={local}, buf={buf:?})");
+        return Err(Errno(EIO));
+    };
 
     let ret = sockaddr_in {
         sin_family: AF_INET as sa_family_t,
@@ -175,23 +187,17 @@ fn inner_af_inet(local: bool, buf: &[u8], address_dst: &mut [u8]) -> socklen_t {
 
         ..sockaddr_in::default()
     };
-    // TODO: safe transmute
-    let address_src = unsafe {
-        core::slice::from_raw_parts((&raw const ret).cast::<u8>(), size_of::<sockaddr_in>())
-    };
-    let to_copy = address_src.len().min(address_dst.len());
-    address_dst[..to_copy].copy_from_slice(&address_src[..to_copy]);
-
-    size_of::<sockaddr_in>().try_into().unwrap()
+    let address_src = ret.as_bytes();
+    Ok(address_dst.copy_common_length_from_slice(address_src))
 }
 
 /// Takes a destination buffer which it copies possibly truncated to, always returns the true
 /// length.
-fn inner_get_name_inner(local: bool, address_dst: &mut [u8], buf: &[u8]) -> Result<socklen_t> {
-    Ok(if buf.starts_with(b"tcp:") || buf.starts_with(b"udp:") {
-        inner_af_inet(local, &buf[4..], address_dst)
+fn inner_get_name_inner(local: bool, address_dst: Out<[u8]>, buf: &[u8]) -> Result<socklen_t> {
+    let len = if buf.starts_with(b"tcp:") || buf.starts_with(b"udp:") {
+        inner_af_inet(local, &buf[4..], address_dst)?
     } else if buf.starts_with(b"/scheme/tcp/") || buf.starts_with(b"/scheme/udp/") {
-        inner_af_inet(local, &buf[12..], address_dst)
+        inner_af_inet(local, &buf[12..], address_dst)?
     } else if buf.starts_with(b"chan:") {
         inner_af_unix(&buf[5..], address_dst)
     } else if buf.starts_with(b"/scheme/chan/") {
@@ -207,7 +213,9 @@ fn inner_get_name_inner(local: bool, address_dst: &mut [u8], buf: &[u8]) -> Resu
             str::from_utf8(buf)
         );
         return Err(Errno(ENOTSOCK));
-    })
+    };
+
+    Ok(socklen_t::try_from(len).expect("size_of sockaddr_in is in u32"))
 }
 
 fn socket_domain_type(socket: c_int) -> Result<(c_int, c_int)> {
@@ -370,7 +378,7 @@ unsafe fn deserialize_name_from_stream(
             })?;*/
 
             let name_dst = unsafe {
-                core::slice::from_raw_parts_mut(
+                Out::from_raw_parts(
                     mhdr.msg_name.cast::<u8>(),
                     mhdr.msg_namelen.try_into().unwrap(),
                 )
@@ -586,8 +594,8 @@ unsafe fn deserialize_ancillary_data_from_stream(
 }
 
 impl PalSocket for Sys {
-    fn accept(socket: c_int, address_dst_opt: Option<&mut [u8]>) -> Result<(c_int, socklen_t)> {
-        let stream = redox_rt::sys::dup(socket as usize, b"listen")?;
+    fn accept(socket: c_int, address_dst_opt: Option<Out<[u8]>>) -> Result<(c_int, socklen_t)> {
+        let stream = redox_rt::sys::dup(socket as usize, b"accept")?;
         let true_addr_len = match address_dst_opt {
             Some(address_dst) => match Self::getpeername(stream as c_int, address_dst) {
                 Ok(len) => len,
@@ -603,104 +611,117 @@ impl PalSocket for Sys {
 
     fn bind(socket: c_int, address_raw: &[u8]) -> Result<()> {
         let _siglock = tmp_disable_signals();
-        match extract_sa_family(address_raw)? {
-            AF_INET => {
-                (bind_or_connect_into(SocketCall::Bind, socket, address_raw))?;
-            }
-            AF_UNIX => {
-                let path_bytes = address_raw
-                    .get(mem::offset_of!(sockaddr_un, sun_path)..)
-                    .ok_or(Errno(EINVAL))?;
-                let path_len = path_bytes
-                    .iter()
-                    .position(|c| *c == 0)
-                    .unwrap_or(path_bytes.len());
-                let path = str::from_utf8(&path_bytes[..path_len]).map_err(|_| Errno(EINVAL))?;
+        if extract_sa_family(address_raw)? == AF_UNIX {
+            let path_bytes = address_raw
+                .get(mem::offset_of!(sockaddr_un, sun_path)..)
+                .ok_or(Errno(EINVAL))?;
+            let path_len = path_bytes
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(path_bytes.len());
+            let path = str::from_utf8(&path_bytes[..path_len]).map_err(|_| Errno(EINVAL))?;
 
-                log::trace!("bind(): path: {:?}", path);
+            log::trace!("bind(): path: {:?}", path);
 
-                let path = RedoxStr::new(path).ok_or(Errno(EINVAL))?;
-                let (dir_path, fd_path) = dir_path_and_fd_path(path)?;
+            let path = RedoxStr::new(path).ok_or(Errno(EINVAL))?;
+            let (dir_path, fd_path) = dir_path_and_fd_path(path)?;
 
-                redox_rt::sys::sys_call_wo(
-                    socket as usize,
-                    fd_path.as_ref().as_bytes(),
-                    CallFlags::empty(),
-                    &[SocketCall::Bind as u64],
+            redox_rt::sys::sys_call_wo(
+                socket as usize,
+                fd_path.as_ref().as_bytes(),
+                CallFlags::empty(),
+                &[SocketCall::Bind as u64],
+            )?;
+
+            let dir_path: Cow<'_, str> = dir_path.into();
+            let fs_bind_result = (|| -> Result<()> {
+                let dirfd = FdGuard::open_into_upper(
+                    &dir_path,
+                    syscall::O_RDONLY | syscall::O_DIRECTORY | O_CLOEXEC,
                 )?;
+                let fd_to_send = FdGuard::new(redox_rt::sys::dup_into_upper(
+                    socket as usize,
+                    b"entrypoint",
+                )?)
+                .to_upper()
+                .unwrap();
+                dirfd.call_wo(
+                    &fd_to_send.as_raw_fd().to_ne_bytes(),
+                    syscall::CallFlags::FD,
+                    &[],
+                )?;
+                Ok(())
+            })();
 
-                let dir_path: Cow<'_, str> = dir_path.into();
-                let fs_bind_result = (|| -> Result<()> {
-                    let dirfd = FdGuard::open_into_upper(
-                        &dir_path,
-                        syscall::O_RDONLY | syscall::O_DIRECTORY | O_CLOEXEC,
-                    )?;
-                    let fd_to_send = FdGuard::new(redox_rt::sys::dup_into_upper(
-                        socket as usize,
-                        b"entrypoint",
-                    )?)
-                    .to_upper()
-                    .unwrap();
-                    dirfd.call_wo(
-                        &fd_to_send.as_raw_fd().to_ne_bytes(),
-                        syscall::CallFlags::FD,
-                        &[],
-                    )?;
-                    Ok(())
-                })();
-
-                if let Err(original_error) = fs_bind_result {
-                    if let Err(unbind_error) = redox_rt::sys::sys_call_wo(
-                        socket as usize,
-                        &[],
-                        CallFlags::empty(),
-                        &[SocketCall::Unbind as u64],
-                    ) {
-                        todo_error!(
-                            0,
-                            unbind_error,
-                            "bind: CRITICAL: failed to unbind socket after a failed transaction"
-                        );
-                    }
-
-                    return Err(original_error);
-                }
-            }
-            _ => {
-                return Err(Errno(EAFNOSUPPORT));
-            }
-        };
-
-        Ok(())
-    }
-
-    fn connect(socket: c_int, address_raw: &[u8]) -> Result<c_int> {
-        match extract_sa_family(address_raw)? {
-            AF_INET => bind_or_connect_into(SocketCall::Connect, socket, address_raw),
-            AF_UNIX => {
-                let path_bytes = address_raw
-                    .get(mem::offset_of!(sockaddr_un, sun_path)..)
-                    .ok_or(Errno(EINVAL))?;
-                let path_cstr =
-                    CStr::from_chars_until_nul(path_bytes).map_err(|_| Errno(EINVAL))?;
-
-                let socket_file_fd = Sys::open(path_cstr, fcntl::O_RDWR, 0)?;
-                let socket_file_fd = FdGuard::new(socket_file_fd as usize);
-
-                redox_rt::sys::sys_call_wo(
-                    &[socket as usize, socket_file_fd.as_raw_fd()][..],
+            if let Err(original_error) = fs_bind_result {
+                if let Err(unbind_error) = redox_rt::sys::sys_call_wo(
+                    socket as usize,
                     &[],
                     CallFlags::empty(),
-                    &[SocketCall::Connect as u64],
-                )?;
-                Result::<c_int, Errno>::Ok(0)
+                    &[SocketCall::Unbind as u64],
+                ) {
+                    todo_error!(
+                        0,
+                        unbind_error,
+                        "bind: CRITICAL: failed to unbind socket after a failed transaction"
+                    );
+                }
+
+                return Err(original_error);
             }
-            AF_UNSPEC => bind_or_connect_into(SocketCall::Connect, socket, address_raw),
-            _ => Err(Errno(EAFNOSUPPORT)),
+
+            Ok(())
+        } else {
+            redox_rt::sys::sys_call_wo(
+                socket as usize,
+                address_raw,
+                CallFlags::empty(),
+                &[SocketCall::Bind as u64],
+            )?;
+
+            Ok(())
         }
     }
 
-    fn getpeername(socket: c_int, address_dst: &mut [u8]) -> Result<socklen_t> {
+    fn connect(socket: c_int, address_raw: &[u8]) -> Result<c_int> {
+        if extract_sa_family(address_raw)? == AF_UNIX {
+            let path_bytes = address_raw
+                .get(mem::offset_of!(sockaddr_un, sun_path)..)
+                .ok_or(Errno(EINVAL))?;
+            // Linux does not require the NUL inside addrlen (libdbus passes none): stop at the first
+            // NUL or the end, like bind() does.
+            let path_len = path_bytes
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(path_bytes.len());
+            let mut path_buf: Vec<u8> = path_bytes[..path_len].to_vec();
+            path_buf.push(0);
+            let path_cstr = CStr::from_chars_until_nul(&path_buf).map_err(|_| Errno(EINVAL))?;
+
+            let socket_file_fd = Sys::open(path_cstr, fcntl::O_RDWR, 0)?;
+            let socket_file_fd = FdGuard::new(socket_file_fd as usize);
+
+            redox_rt::sys::sys_call_wo(
+                &[socket as usize, socket_file_fd.as_raw_fd()][..],
+                &[],
+                CallFlags::empty(),
+                &[SocketCall::Connect as u64],
+            )?;
+
+            Ok(0)
+        } else {
+            redox_rt::sys::sys_call_wo(
+                socket as usize,
+                address_raw,
+                CallFlags::empty(),
+                &[SocketCall::Connect as u64],
+            )?;
+
+            Ok(0)
+        }
+    }
+
+    fn getpeername(socket: c_int, address_dst: Out<[u8]>) -> Result<socklen_t> {
         let mut buf = [0; 256];
         let len = redox_rt::sys::sys_call_ro(
             socket as usize,
@@ -712,7 +733,7 @@ impl PalSocket for Sys {
         inner_get_name_inner(false, address_dst, &buf[..len])
     }
 
-    fn getsockname(socket: c_int, address_dst: &mut [u8]) -> Result<socklen_t> {
+    fn getsockname(socket: c_int, address_dst: Out<[u8]>) -> Result<socklen_t> {
         let mut buf = [0; 256];
         let len = syscall::fpath(socket as usize, &mut buf)?;
 
@@ -766,7 +787,7 @@ impl PalSocket for Sys {
 
         todo_skip!(
             0,
-            "getsockopt({}, {}, {}, {:#x?})",
+            "getsockopt({}, {}, {}, {:x?})",
             socket,
             level,
             option_name,
@@ -775,8 +796,12 @@ impl PalSocket for Sys {
         Err(Errno(ENOSYS))
     }
 
-    #[expect(unused_variables, reason = "Redox has no need to listen")]
     fn listen(socket: c_int, backlog: c_int) -> Result<()> {
+        redox_rt::sys::sys_call(
+            socket as usize,
+            CallFlags::empty(),
+            &[SocketCall::Listen as u64, backlog as u64],
+        )?;
         Ok(())
     }
 
