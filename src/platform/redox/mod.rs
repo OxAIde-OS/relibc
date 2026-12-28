@@ -1,3 +1,4 @@
+use alloc::string::String;
 use core::{
     cell::Cell,
     convert::TryFrom,
@@ -11,6 +12,7 @@ use redox_protocols::protocol::{Rlimit, WaitFlags, wifstopped};
 use redox_rt::{
     RtTcb,
     signal::tmp_disable_signals,
+    sync::Mutex,
     sys::{Resugid, WaitpidTarget},
 };
 use syscall::{
@@ -26,6 +28,7 @@ use self::{
 use super::{Pal, Read, types::*};
 use crate::{
     c_str::CStr,
+    cxa,
     error::{Errno, Result},
     fs::File,
     header::{
@@ -63,7 +66,7 @@ use crate::{
         ERRNO,
         sys::{
             path::{CwdPath, to_cwd_path},
-            timer::{RlctTimer, TIMERS, timer_routine, timer_update_wake_time},
+            timer::{RlctTimer, TIMERS, TimerFd, timer_routine, timer_update_wake_time},
         },
     },
     pthread,
@@ -77,6 +80,17 @@ mod event;
 pub(crate) mod exec;
 mod extra;
 mod libcscheme;
+mod iotrace;
+
+/// relibc is initialised: the I/O trace may now read its environment.
+pub fn iotrace_arm() {
+    iotrace::arm()
+}
+pub use iotrace::AllocGuard as IotraceAllocGuard;
+#[inline]
+pub fn iotrace_alloc_guard() -> IotraceAllocGuard {
+    iotrace::AllocGuard::new()
+}
 mod libredox;
 pub(crate) mod path;
 mod poll;
@@ -89,6 +103,9 @@ mod timer;
 
 static mut BRK_CUR: *mut c_void = ptr::null_mut();
 static mut BRK_END: *mut c_void = ptr::null_mut();
+
+/// TODO: This is badly designed, replace with fd-based tty
+pub static TTY: Mutex<Option<String>> = Mutex::new(None);
 
 const PAGE_SIZE: usize = 4096;
 fn round_up_to_page_size(val: usize) -> Option<usize> {
@@ -105,9 +122,19 @@ fn cvt_uid(id: c_int) -> Result<Option<u32>> {
 
 static CLONE_LOCK: RwLock<()> = RwLock::new(());
 
-// TODO: close on thread exit?
 #[thread_local]
 static CACHED_RANDOM_FD: Cell<Option<[usize; 2]>> = Cell::new(None);
+
+extern "C" fn destruct_random_event(_: *mut c_void) {
+    if let Some([fd1, fd2]) = CACHED_RANDOM_FD.take() {
+        if let Err(e) = redox_rt::sys::close(fd1) {
+            log::warn!("destruct_random_event({}) did not succeed: {e:?}", fd1);
+        }
+        if let Err(e) = redox_rt::sys::close(fd2) {
+            log::warn!("destruct_random_event({}) did not succeed: {e:?}", fd2);
+        }
+    }
+}
 
 /// Redox syscall implementation of [`Pal`].
 pub struct Sys;
@@ -246,7 +273,11 @@ impl Pal for Sys {
     }
 
     fn close(fd: c_int) -> Result<()> {
+        let t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
         let r = redox_rt::sys::close(fd as usize).map(|_| ());
+        if t0 != 0 {
+            iotrace::closed(t0, fd);
+        }
         trace_log!("close({fd}) = {:?}", r);
         r.map_err(Errno::from)
     }
@@ -258,10 +289,15 @@ impl Pal for Sys {
     }
 
     fn exit(status: c_int) -> ! {
+        iotrace::flush_final();
         redox_rt::sys::posix_exit(status)
     }
 
     unsafe fn execve(path: CStr, argv: *const *mut c_char, envp: *const *mut c_char) -> Result<()> {
+        if iotrace::on() {
+            iotrace::path_op("exec", iotrace::now_us(), path.to_bytes(), "");
+            iotrace::flush_final();
+        }
         self::exec::execve(
             Executable::AtPath(path),
             self::exec::ArgEnv::C { argv, envp },
@@ -477,6 +513,7 @@ impl Pal for Sys {
     }
 
     unsafe fn fork() -> Result<pid_t> {
+        iotrace::flush_final();
         // TODO: Find way to avoid lock.
         let _guard = CLONE_LOCK.write();
 
@@ -500,6 +537,9 @@ impl Pal for Sys {
     }
 
     fn fstatat(dirfd: c_int, path: Option<CStr>, buf: Out<stat>, flags: c_int) -> Result<()> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __pb: &[u8] = path.map(|p| p.to_bytes()).unwrap_or(b"");
+        let __r: Result<()> = (|| {
         let _siglock = tmp_disable_signals();
         // `path` should be non-null.
         let mut path = path.ok_or(Errno(EFAULT))?;
@@ -520,6 +560,9 @@ impl Pal for Sys {
         let file = openat2(dirfd, path, flags, fcntl::O_PATH)?;
         libredox::fstat(*file as usize, Some(buf))?;
         Ok(())
+        })();
+        if __t0 != 0 { iotrace::path_op("stat", __t0, __pb, if __r.is_ok() { "ok" } else { "err" }); }
+        __r
     }
 
     fn fstatvfs(fildes: c_int, buf: Out<statvfs>) -> Result<()> {
@@ -579,7 +622,12 @@ impl Pal for Sys {
     }
 
     fn getdents(fd: c_int, buf: &mut [u8], opaque: u64) -> Result<usize> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __r: Result<usize> = (|| {
         Ok(libredox::getdents(fd as usize, buf, opaque)?)
+        })();
+        if __t0 != 0 { iotrace::fd_op("getdents", __t0, fd, if __r.is_ok() { "ok" } else { "err" }); }
+        __r
     }
 
     fn dir_seek(_fd: c_int, _off: u64) -> Result<()> {
@@ -704,6 +752,11 @@ impl Pal for Sys {
                 ];
                 //TODO: different fd to save if /dev/random equivalent is used
                 CACHED_RANDOM_FD.set(Some(ep));
+                cxa::__cxa_thread_atexit_impl(
+                    destruct_random_event,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
                 ep
             }
         };
@@ -924,6 +977,8 @@ impl Pal for Sys {
         fildes: c_int,
         off: off_t,
     ) -> Result<*mut c_void> {
+        let __t0 = if iotrace::on() && flags & MAP_ANONYMOUS != MAP_ANONYMOUS { iotrace::now_us() } else { 0 };
+        let __r: Result<*mut c_void> = (|| {
         // 0 is invalid per spec
         if len == 0 {
             return Err(Errno(EINVAL));
@@ -946,6 +1001,9 @@ impl Pal for Sys {
         } else {
             (unsafe { syscall::fmap(fildes as usize, &map) })?
         } as *mut c_void)
+        })();
+        if __t0 != 0 { iotrace::fd_op("mmap", __t0, fildes, &alloc::format!("len {len} off {off}")); }
+        __r
     }
 
     #[expect(unused_variables, reason = "function not yet implemented")]
@@ -1037,6 +1095,9 @@ impl Pal for Sys {
     }
 
     fn openat(dirfd: c_int, path: CStr, oflag: c_int, mode: mode_t) -> Result<c_int> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __pb: &[u8] = path.to_bytes();
+        let __r: Result<c_int> = (|| {
         let path = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
 
         // POSIX states that umask should affect the following:
@@ -1049,6 +1110,9 @@ impl Pal for Sys {
         let effective_mode = mode & !(redox_rt::sys::get_umask() as mode_t);
 
         Ok(libredox::openat(dirfd, path, oflag, effective_mode)? as c_int)
+        })();
+        if __t0 != 0 { iotrace::opened(__t0, __pb, oflag, __r.as_ref().map(|f| *f).map_err(|e| e.0)); }
+        __r
     }
 
     fn pipe2(mut fds: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
@@ -1165,8 +1229,13 @@ impl Pal for Sys {
     }
 
     fn read(fd: c_int, buf: &mut [u8]) -> Result<usize> {
+        let __t0 = if iotrace::on() { iotrace::now_us() } else { 0 };
+        let __r: Result<usize> = (|| {
         let fd = usize::try_from(fd).map_err(|_| Errno(EBADF))?;
         Ok(redox_rt::sys::posix_read(fd, buf)?)
+        })();
+        if __t0 != 0 { if let Ok(n) = &__r { iotrace::read_bytes(fd, *n); if iotrace::now_us() - __t0 > 5000 { iotrace::fd_op("slowread", __t0, fd, ""); } } }
+        __r
     }
 
     fn pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<usize> {
@@ -1264,6 +1333,17 @@ impl Pal for Sys {
     fn sched_yield() -> Result<()> {
         syscall::sched_yield()?;
         Ok(())
+    }
+
+    fn self_exe(out: &mut [u8]) -> Result<usize> {
+        let fd = Self::open(
+            c"/scheme/sys/exe".into(),
+            fcntl::O_RDONLY | fcntl::O_CLOEXEC,
+            0,
+        )?;
+        let res = Self::read(fd, out);
+        let _ = Self::close(fd);
+        res
     }
 
     unsafe fn setgroups(size: size_t, list: *const gid_t) -> Result<()> {
@@ -1768,6 +1848,23 @@ impl Pal for Sys {
         }
 
         Ok(())
+    }
+
+    fn timerfd_create(clock_id: clockid_t, flags: c_int) -> Result<c_int> {
+        TimerFd::create(clock_id, flags)
+    }
+
+    fn timerfd_gettime(fd: c_int) -> Result<itimerspec> {
+        TimerFd::gettime(fd)
+    }
+
+    fn timerfd_settime(
+        fd: c_int,
+        flags: c_int,
+        new_value: &itimerspec,
+        old_value: Option<Out<itimerspec>>,
+    ) -> Result<()> {
+        TimerFd::settime(fd, flags, new_value, old_value)
     }
 
     fn umask(mask: mode_t) -> mode_t {

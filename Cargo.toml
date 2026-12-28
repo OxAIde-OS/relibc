@@ -71,7 +71,7 @@ bitflags = "2"
 ioslice = { version = "0.6", default-features = false }
 plain = "0.2"
 redox-path = "0.4.1"
-redox_protocols = { package = "libredox", version = "0.2.2", default-features = false, features = ["protocol"] }
+redox_protocols = { package = "libredox", version = "0.2.3", default-features = false, features = ["protocol"] }
 redox_syscall = "0.10"
 
 [build-dependencies]
@@ -81,7 +81,7 @@ cc = "1"
 bitflags.workspace = true
 arrayvec = { version = "0.7.6", default-features = false }
 cbitset = "0.2"
-posix-regex = { version = "0.1.4", features = ["no_std"] }
+posix-regex = { version = "0.2", features = ["no_std"] }
 
 rand = { version = "0.10", default-features = false }
 rand_xorshift = "0.5"
@@ -151,5 +151,5 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 
-# [patch.crates-io]
-# redox_syscall = {git = "https://gitlab.redox-os.org/redox-os/kernel/"}
+[patch.crates-io]
+redox_syscall = {git = "https://gitlab.redox-os.org/redox-os/kernel/"}

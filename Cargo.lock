@@ -279,9 +279,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libredox"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5af1f5b73a41c5574a999254b6277bc7e86ff0c5799986245074881084f9df4e"
+checksum = "94c8350351a0e3f53f972fe6a43cf6188a8765f2fa14b3886c7cc93abbe4f71c"
 dependencies = [
  "bitflags",
  "libc",
@@ -391,9 +391,9 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "posix-regex"
-version = "0.1.4"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66df580334caab2f744839ab1be85493d7ec731a92d6cf928008ab0b212bf3bc"
+checksum = "e757c1dfcfc94c8b18f5eb7951723b68a61948b98c7f23ee37e42c77cd0b4800"
 
 [[package]]
 name = "proc-macro2"
@@ -517,8 +517,7 @@ dependencies = [
 [[package]]
 name = "redox_syscall"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd973c57f78f119dcdcc597c41488cf409f26341a478d2fb580bbef1f731819"
+source = "git+https://gitlab.redox-os.org/redox-os/kernel/#158bc616967e391fb026dc4b2390382b20b7f374"
 dependencies = [
  "bitflags",
 ]

@@ -21,7 +21,10 @@ use crate::{
     c_str::CStr,
     header::{dl_tls::__tls_get_addr, sys_mman},
     ld_so::debug::LinkMapGuard,
-    platform::{Pal, Sys, types::c_void},
+    platform::{
+        Pal, Sys,
+        types::{c_void, dev_t, ino_t},
+    },
 };
 use alloc::{
     boxed::Box,
@@ -368,7 +371,7 @@ impl Drop for MemoryMapHandle {
     }
 }
 
-/// Use to represent a library as well as all the symbols that is loaded withen it.
+/// Use to represent a library as well as all the symbols that is loaded within it.
 pub struct DSO {
     pub name: String,
     pub path_c: CString,
@@ -383,6 +386,7 @@ pub struct DSO {
     pub tls_offset: usize,
     pub phdrs: *const ProgramHeader,
     pub phnum: usize,
+    pub dev_ino: Option<(dev_t, ino_t)>,
 
     pub(super) dynamic: Dynamic<'static>,
 
@@ -401,7 +405,7 @@ pub struct DSO {
 
 impl DSO {
     #[expect(clippy::not_unsafe_ptr_arg_deref, reason = "see FIXME note")]
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub fn from_raw(
         base: *const u8,
         dyns: &[Dyn],
@@ -435,6 +439,7 @@ impl DSO {
                         .expect("always within bounds"),
                     segment_size: memsz,
                     offset: Master::block_end(tls_offset, memsz, align),
+                    dlopened: false,
                 }
             })
             .unwrap();
@@ -452,6 +457,7 @@ impl DSO {
             phdrs: phdrs.as_ptr(),
             phnum: phdrs.len(),
             dlopened: false,
+            dev_ino: None,
             entry_point: 0,
             base,
             mmap: None,
@@ -466,9 +472,14 @@ impl DSO {
         (dso, tcb_master)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    /// # Errors
+    ///
+    /// - `data` failed to parse as raw ELF file data.
+    /// - `path` failed to parse as a `CString`.
+    /// - mmap and copying failed.
+    #[expect(clippy::too_many_arguments, reason = "all required")]
     pub fn new(
-        path: &str,
+        path_c: CString,
         data: &[u8],
         base_addr: Option<usize>,
         dlopened: bool,
@@ -476,13 +487,14 @@ impl DSO {
         id: usize,
         tls_module_id: usize,
         tls_offset: usize,
+        dev_ino: (dev_t, ino_t),
     ) -> Result<(DSO, Option<Master>, Vec<ProgramHeader>), String> {
         let elf = ElfFile::parse(data).map_err(|err| err.to_string())?;
 
-        let path_c = CString::new(path).map_err(|err| err.to_string())?;
+        let path = path_c.to_str().map_err(|err| err.to_string())?;
         let path_cc = CStr::borrow(&path_c);
         let (mmap, link_guard, tcb_master, dynamic) =
-            DSO::mmap_and_copy(path, &path_cc, &elf, data, base_addr, tls_offset)?;
+            DSO::mmap_and_copy(path, &path_cc, &elf, data, base_addr, tls_offset, dlopened)?;
 
         let name = match dynamic.soname {
             Some(soname) => soname,
@@ -517,6 +529,7 @@ impl DSO {
             base: mmap.as_ptr(),
             mmap: Some(mmap),
             mmap_symbols: None,
+            dev_ino: Some(dev_ino),
 
             tls_module_id: if tcb_master.is_some() {
                 tls_module_id
@@ -674,6 +687,7 @@ impl DSO {
         data: &'a [u8],
         base_addr: Option<usize>,
         tls_offset: usize,
+        dlopened: bool,
     ) -> Result<
         (
             MemoryMapHandle,
@@ -849,6 +863,7 @@ impl DSO {
                             .expect("always within bounds"),
                         segment_size: memsz,
                         offset: Master::block_end(tls_offset, memsz, align),
+                        dlopened,
                     });
                     log::trace!("  tcb master {:x?}", tcb_master);
                 }

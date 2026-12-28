@@ -357,7 +357,7 @@ pub trait Pal {
         Self::openat(AT_FDCWD, path, oflag, mode)
     }
 
-    /// Platform implementation of `openat()` (TODO) from [`fcntl.h`](crate::header::fcntl).
+    /// Platform implementation of [`openat()`](crate::header::fcntl::openat) from [`fcntl.h`](crate::header::fcntl).
     fn openat(dirfd: c_int, path: CStr, oflag: c_int, mode: mode_t) -> Result<c_int>;
 
     /// Platform implementation of [`pipe2()`](crate::header::unistd::pipe2) from [`unistd.h`](crate::header::unistd).
@@ -432,6 +432,9 @@ pub trait Pal {
     /// Platform implementation of [`sched_yield()`](crate::header::sched::sched_yield) from [`sched.h`](crate::header::sched).
     fn sched_yield() -> Result<()>;
 
+    /// Platform implementation of getting the path of current executable
+    fn self_exe(out: &mut [u8]) -> Result<usize>;
+
     /// Platform implementation of [`setgroups()`](crate::header::grp::setgroups) from [`grp.h`](crate::header::grp).
     unsafe fn setgroups(size: size_t, list: *const gid_t) -> Result<()>;
 
@@ -484,6 +487,20 @@ pub trait Pal {
         flags: c_int,
         value: &itimerspec,
         ovalue: Option<Out<itimerspec>>,
+    ) -> Result<()>;
+
+    /// Platform implementation of [`timerfd_create()`](crate::header::sys_timerfd::timerfd_create) from [`sys/timerfd.h`](crate::header::sys_timerfd).
+    fn timerfd_create(clock_id: clockid_t, flags: c_int) -> Result<c_int>;
+
+    /// Platform implementation of [`timerfd_gettime()`](crate::header::sys_timerfd::timerfd_gettime) from [`sys/timerfd.h`](crate::header::sys_timerfd).
+    fn timerfd_gettime(fd: c_int) -> Result<itimerspec>;
+
+    /// Platform implementation of [`timerfd_settime()`](crate::header::sys_timerfd::timerfd_settime) from [`sys/timerfd.h`](crate::header::sys_timerfd).
+    fn timerfd_settime(
+        fd: c_int,
+        flags: c_int,
+        new_value: &itimerspec,
+        old_value: Option<Out<itimerspec>>,
     ) -> Result<()>;
 
     // Always successful
