@@ -1723,10 +1723,15 @@ __tlsdesc_dynamic:
     mov rax, [rax + 8] // TLS descriptor
     mov rbx, [rax + {TLS_DESCRIPTOR_MODULE_ID_OFF}] // tls_descriptor.module_id
     mov rcx, [rax + {TLS_DESCRIPTOR_ADDEND_OFF}] // tls_descriptor.addend
+
+    cmp rbx, qword ptr fs:[{DTV_LEN_OFF}] // tcb.dtv_len
+    jae 1f // this thread's DTV does not reach the module yet
     mov rax, qword ptr fs:[{DTV_PTR_OFF}] // tcb.dtv_ptr
 
     // tcb.dtv_ptr[tls_descriptor.module_id] + tls_descriptor.addend
     mov rax, [rax + rbx * 8]
+    test rax, rax
+    jz 1f // module block not allocated in this thread yet
     add rax, rcx
     sub rax, qword ptr fs:[{TCB_SELF_PTR_OFF}]
 
@@ -1734,11 +1739,79 @@ __tlsdesc_dynamic:
     pop rbx
 
     ret
+
+1:
+    // Slow path (a thread created after the module was dlopen'ed): __tls_get_addr allocates the
+    // DTV entry. A TLS descriptor resolver preserves every register but rax (and the flags).
+    // On entry rsp % 16 == 8; after 2 + 7 pushes and the 272-byte frame it is 0 again.
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 272
+    movups xmmword ptr [rsp + 0], xmm0
+    movups xmmword ptr [rsp + 16], xmm1
+    movups xmmword ptr [rsp + 32], xmm2
+    movups xmmword ptr [rsp + 48], xmm3
+    movups xmmword ptr [rsp + 64], xmm4
+    movups xmmword ptr [rsp + 80], xmm5
+    movups xmmword ptr [rsp + 96], xmm6
+    movups xmmword ptr [rsp + 112], xmm7
+    movups xmmword ptr [rsp + 128], xmm8
+    movups xmmword ptr [rsp + 144], xmm9
+    movups xmmword ptr [rsp + 160], xmm10
+    movups xmmword ptr [rsp + 176], xmm11
+    movups xmmword ptr [rsp + 192], xmm12
+    movups xmmword ptr [rsp + 208], xmm13
+    movups xmmword ptr [rsp + 224], xmm14
+    movups xmmword ptr [rsp + 240], xmm15
+
+    lea rax, [rbx + 1] // dl_tls_index.ti_module is 1-based
+    mov qword ptr [rsp + 256], rax
+    mov qword ptr [rsp + 264], 0 // ti_offset = 0: the module's block
+    mov rbx, rcx // addend (rbx survives the call)
+    lea rdi, [rsp + 256]
+    call {TLS_GET_ADDR}
+    add rax, rbx
+    sub rax, qword ptr fs:[{TCB_SELF_PTR_OFF}]
+
+    movups xmm0, xmmword ptr [rsp + 0]
+    movups xmm1, xmmword ptr [rsp + 16]
+    movups xmm2, xmmword ptr [rsp + 32]
+    movups xmm3, xmmword ptr [rsp + 48]
+    movups xmm4, xmmword ptr [rsp + 64]
+    movups xmm5, xmmword ptr [rsp + 80]
+    movups xmm6, xmmword ptr [rsp + 96]
+    movups xmm7, xmmword ptr [rsp + 112]
+    movups xmm8, xmmword ptr [rsp + 128]
+    movups xmm9, xmmword ptr [rsp + 144]
+    movups xmm10, xmmword ptr [rsp + 160]
+    movups xmm11, xmmword ptr [rsp + 176]
+    movups xmm12, xmmword ptr [rsp + 192]
+    movups xmm13, xmmword ptr [rsp + 208]
+    movups xmm14, xmmword ptr [rsp + 224]
+    movups xmm15, xmmword ptr [rsp + 240]
+    add rsp, 272
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
 ",
     TLS_DESCRIPTOR_MODULE_ID_OFF = const offset_of!(TlsDescriptor, module_id),
     TLS_DESCRIPTOR_ADDEND_OFF = const offset_of!(TlsDescriptor, addend),
     DTV_PTR_OFF = const offset_of!(Tcb, dtv_ptr),
+    DTV_LEN_OFF = const offset_of!(Tcb, dtv_len),
     TCB_SELF_PTR_OFF = const offset_of!(Tcb, generic.tcb_ptr),
+    TLS_GET_ADDR = sym crate::header::dl_tls::__tls_get_addr,
 );
 
 #[cfg(target_arch = "x86")]
